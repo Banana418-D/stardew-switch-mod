@@ -1,11 +1,11 @@
 Stardew Valley (Switch) native mod -- package manifest
 
-版本          v1.13
-构建          v792-723655d8
-打包时间      2026-12-10 14:54
+版本          v1.13.1
+构建          v793-b4888bd7
+打包时间      2026-12-10 15:44
 
-subsdk8       md5 723655d8e97fbdb50b633ce584cce056
-              242101 字节
+subsdk8       md5 b4888bd7561d4415c483de6b9b672da4
+              241956 字节
 main.npdm     md5 6f281d0b48f69eb26fdebb1ffd265ef6
               1516 字节
 sdv_items.ovl md5 c3859f48846a66e16499079001806e99

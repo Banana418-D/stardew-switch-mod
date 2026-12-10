@@ -1023,7 +1023,7 @@ namespace {
      * which file is actually running is to look at the screen -- and twice now
      * a screenshot turned out to be an older build than the one that had just
      * been handed over.  Keep it equal to the `builds/vNNN-...` number. */
-    constexpr int kBuildNo = 792;
+    constexpr int kBuildNo = 793;
 
     constexpr int kMapStage = 327;
     /* The avatar block and its build tag both derive from this one constant, so
@@ -27785,12 +27785,31 @@ namespace {
                     ? reinterpret_cast<void* (*)(void*)>(
                           g_base + kCurrentToolOff)(vpl)
                     : nullptr;
-                const bool von = kConnViz && s_worldAlive != 0 &&
-                                 ToolIsScythe(vitem);
+                /* v793: the overlay belongs to the automation switch, not to
+                 * the scythe alone.  Until now holding a scythe painted the
+                 * group overlay even with the Mod page row off, which made the
+                 * switch look half-broken ("关掉了还画线").  Gate it on
+                 * AutomateOn() so one switch owns the whole feature; when the
+                 * row is off von is false and the transition below clears
+                 * s_vizOn, which alone stops every draw call. */
+                const bool von = kConnViz && AutomateOn() &&
+                                 s_worldAlive != 0 && ToolIsScythe(vitem);
                 if ((von ? 1 : 0) != static_cast<int>(s_vizOn)) {
                     s_vizOn = von ? 1u : 0u;
                     LOGF("viz: %s live=%d red=%d", von ? "on" : "off",
                          s_vizLiveN, s_vizRedN);
+                    /* v793: switching off must leave nothing behind.  The
+                     * cache is only rebuilt while automation runs, so without
+                     * this the last group stays frozen and is repainted the
+                     * moment the scythe comes out again -- a one-frame flash
+                     * of a layout that no longer exists. */
+                    if (!von) {
+                        s_vizLoc = nullptr;
+                        s_vizLiveN = 0;
+                        s_vizRedN = 0;
+                        s_vizCoreN = 0;
+                        s_vizChestN = 0;
+                    }
                 }
                 /* Heartbeat: the ring only keeps ~1 MB (about 20 s of stage
                  * marks), so a single transition line is usually rolled out
@@ -32592,7 +32611,12 @@ namespace {
      * Everything is the game's own 1x1 white texture; no managed allocation and
      * no writes to game state, so this cannot repeat the v727 crash class. */
     void DrawConnViz(void* batch) {
-        if (!kConnViz || s_vizOn == 0 || batch == nullptr || !Plausible(batch)) {
+        /* v793: second gate.  s_vizOn already follows the row, but the draw
+         * hook is the one place a stale flag would still put pixels on screen,
+         * and g_rowOn is a plain array read -- no managed call, so it is safe
+         * from the renderer. */
+        if (!kConnViz || s_vizOn == 0 || !AutomateOn() || batch == nullptr ||
+            !Plausible(batch)) {
             return;
         }
         /* The data is rebuilt every automation pass (~1/8 s) and stays valid
