@@ -121,4 +121,22 @@ inline int Lookup(const char* spriteName) {
     return 0;
 }
 
+/* Is this the internal name of a known villager?
+ *
+ * v662 uses this as a whitelist for the duplicate sweep.  Only names in this
+ * table are eligible, which is what keeps a room with three "Green Slime"
+ * monsters intact: monsters, player-named children and horses are not here,
+ * so a shared name among them is never treated as a duplicate. */
+inline bool Contains(const char* name) {
+    if (name == nullptr || *name == '\0') {
+        return false;
+    }
+    for (int i = 0; i < kTableLen; i++) {
+        if (PrefixMatch(kTable[i].name, name, true)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace npccrop

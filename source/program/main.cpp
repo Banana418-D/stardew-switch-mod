@@ -28,6 +28,7 @@
 //   * the process needs an npdm that grants svcMapProcessMemory, which the
 //     game's own npdm does not
 
+#include <cstdarg>
 #include <cstdio>
 
 #include "lib.hpp"
@@ -49,21 +50,11 @@
 #include "program/leo_head.hpp"
 #include "program/set_time.hpp"
 
-#include "program/sdlog.hpp"
-#include "program/ringlog.hpp"
+#include "program/s0probe.hpp"
+#include "program/s1a.hpp"
 #include "program/offset_tables.hpp"
 
 
-/* Mirror a line to both the debug output and sdmc:/sdv_map.log.
- *
- * v641: g_logQuiet silences BOTH channels while there is no world.  sdlog's
- * own SetGate() was added in v613 with a comment saying "the update hook
- * closes it while there is no world" -- but it never had a single caller.
- * That is the whole reason v617 (no hooks, therefore no log at all) was the
- * only build that never froze on the character-creation screen: every other
- * build kept an open fs handle and wrote to the card during the applet switch
- * that brings up the system software keyboard. */
-static volatile unsigned g_logQuiet = 0;
 /* v646: logging is BACK.  v645 proved on hardware that the hang is caused by
  * the fs SERVICE SESSIONS (sm:, fsp-srv, the SD-card FsFileSystem) being held
  * for the whole process -- not by the text of the log, not by the FsFile, and
@@ -88,21 +79,189 @@ static volatile unsigned g_logQuiet = 0;
  * now opens ZERO fs service sessions for its entire lifetime, which is the
  * v645 state that was proven safe -- but with logs covering every world,
  * every menu and every applet switch.  See docs/RINGLOG_PLAN.md.
+ */
+/* v725: per-frame / per-object / per-castclass dev probes are NOT part of the
+ * stable log set.  They are the `cg/xg/iw/w1/w2/mn/mx/o n=/gp` lines that only
+ * exist to chase a hang; with this false the release log keeps the cold paths
+ * (gate, tractor, elevator, errors) and costs nothing inside the frame. */
+constexpr bool kDiagHot = false;
+
+
+
+/* ================= v677: 卡?看门??=================
  *
- * kNoLog stays as the last-resort escape hatch: true compiles even the RAM
- * ring writes out. */
-constexpr bool kNoLog = false;
-#define LOGF(...) do { if (!kNoLog) { ringlog::Append(__VA_ARGS__); } } while (0)
-/* Periodic chatter.  Costs the same to write but is refused whenever the log's
- * token bucket is half spent, so heartbeats and pass counters cannot starve the
- * event lines -- which is exactly what happened to the first SDLOG-5 run: 399
- * of 400 lines were heartbeat and the cap ended the log after a minute. */
-#define LOGL(...) do { if (!kNoLog) { ringlog::Append(__VA_ARGS__); } } while (0)
-/* v634: for lines that are printed at most once per session.  LOGF goes through
- * the token bucket (12 lines / 2 s), and a once-only line that is dropped is
- * gone for good -- that is why nine minutes of v633 play produced not a single
- * `bundle:` line even though the code had run.  These bypass the bucket. */
-#define LOGM(...) do { if (!kNoLog) { ringlog::Append(__VA_ARGS__); } } while (0)
+ * 前面三条写盘的路都已经在真机上撞死了，这里换?条完全不同的思路：不写盘?? * 让系统自己写?? *
+ * 事实：卡死时进程并没有? —??玩?能按 HOME ?出，说明调度器还在转，只?? * 主线程卡在某万?数里出不来?既然?此，就再??条最低优先级的线程，它只?? * 发现"主线程的帧???20 秒没??，就调用 svcBreak 把进程断掉?? *
+ * 斎?之后，Atmosphère ??creport 会生?? *   sdmc:/atmosphere/crash_reports/<时间??_<titleid>.log
+ * 里面有一??"Thread Report"，会??*?有线??*??PC / SP / 调用栈都写下?? * （最??96 为?程）。卡住的主线程是???PC、调用栈?么形状，全在里面?? *
+ * 为什么这条路比日志更硼?
+ *   - mod 侧零 fs 会话 ??不会重演 v645 那? applet 切换冻机
+ *   - 不需??svcOutputDebugString 权限 ??不会重演 v676 那? SaltySD 加载失败
+ *   - 即使日志通道全废，只要进程还能?斎?就有现场
+ *
+ * 代价：卡死时会真的把游戏崩掉。但卡?朝?也只能长按电源键，进度一样保不住?? *
+ * 武?条件叜? s_worldAlive（任何菜??加载界面下都??0），?以按 HOME?? * ?特斯拉菜单??档都不会诧?发?阈??20 秒也远高于?常加载??*/
+namespace wd {
+
+/* v678: ON again -- but the thread is now born LATE.
+ *
+ * v677 shipped this on and the game hung on the Nintendo splash twice in a
+ * row (sessions 178/179), while v675 -- same code without this thread -- ran
+ * 8m52s.  The only structural difference was a bare svcCreateThread issued
+ * from main() while SaltySD was still walking its own load sequence.  That
+ * call is gone: Start() now runs lazily from wd::Kick(), after the farm has
+ * been on screen for 120 frames.  Load-time behaviour is therefore identical
+ * to v675 -- zero extra threads until the world is actually running -- and a
+ * session that never reaches a world never creates one at all. */
+/* v684: OFF for good -- svcCreateThread itself is the hang.
+ *
+ * Three data points, all on this console:
+ *   v677  Start() from main(), before SaltySD finished  -> hang on Nintendo splash
+ *   v682  Start() from the update hook, frame 30 of load -> hang on the rabbit logo
+ *   v683  same hook, but Start() never called while loading -> game still hung,
+ *         and this time on the save-loading screen
+ *
+ * The first two are the same event: a bare svcCreateThread issued while the
+ * process is still initialising does not return.  It does not fail either --
+ * no 'WDFA' break, no 'WDOK' break, just a main thread parked inside the SVC.
+ * That is why every watchdog build behaved like a hang of its own.
+ *
+ * The third point matters just as much: v683 creates no thread during loading
+ * at all, and the load still hangs.  So the save-loading hang is NOT ours --
+ * it is the environment (save file or SD filesystem), and no watchdog would
+ * ever have caught it.  Chase that separately; keep this thread dead. */
+constexpr bool kOn = false;
+
+/* 8 KiB 栈：这个线程不做格式化?不??stdio、不做?归，只睡和比较??*/
+alignas(0x1000) unsigned char s_stack[0x2000];
+
+volatile unsigned long long g_beat = 0;   /* 主线程每??+1 */
+volatile unsigned g_armed = 0;            /* 叜?世界在跑时才???*/
+volatile unsigned g_idle = 0;             /* 连续空转次数（诊斔???*/
+volatile unsigned g_fired = 0;            /* 已触??*/
+volatile unsigned g_startRc = 0xFFFFFFFFu;/* 线程创建结果，非 0 就是没起??*/
+
+constexpr unsigned kPeriodMs = 250u;
+/* v679: 20 s -> 10 s.  worldRunning 为真时十秒没有一帧，在?常游戏里不存?? * （???过场/菜单全是 worldRunning=false，看门狗不?装）。上??20 秒的阈?? * ??到底等?没等??变成??不清的问题，缩短??40 拍把这?模糊消掉??*/
+constexpr unsigned kLimit = 40u;          /* 250 ms * 40 = 10 s */
+
+/* v680 DIAG ?关?? *
+ * true  : 线程?起来??svcBreak('WDOK')；创建失败则??Start() 里由主线?? *         svcBreak('WDFA', rc)。两条路都会让游戏在进世界约 2 秒后崩掉?? *         但崩出来的报告能明确回答"线程建成了没???? *         这一??*不能用来??*，只用来取证?? * false : 正常看门狗?为?? *
+ * v684: OFF.  The self-test never got to run anyway (kOn is false), and
+ * keeping it on would have armed one more way to hang the process the moment
+ * anyone flipped kOn back.  Diagnosis now goes through the RAM ring instead --
+ * see loadtrace below. */
+constexpr bool kSelfTest = false;
+
+/* ??svcCreateThread 起的线程从入口返回不会自己结束，必须显式 svcExitThread??*/
+void Trampoline(void*) {
+    /* v680 DIAG: 线程起来的??件事就是臈???     *
+     * 盚?叜??丼?回答"这条线程到底能不能在游戏进程里活下来"??     * 进世??2 秒后游戏必崩，creport 报告里?果出现这条线程，说明
+     * svcCreateThread 在真机上昏?以用??—????v678/v679 卡?时不触发??     * 就只能是"心跳还在??（主线程没?，卡的是渲染层），?不昺?程没跑??     *
+     * inval1 = 'WDOK'，报告里 Break 行会带出来??*/
+    if (kSelfTest) {
+        (void)svcBreak(BreakReason_Assert, 0x57444F4Bull, 0x1ull);
+        svcExitThread();
+    }
+    unsigned long long last = 0;
+    unsigned idle = 0;
+    for (;;) {
+        svcSleepThread(static_cast<s64>(kPeriodMs) * 1000000LL);
+        if (g_armed == 0u) {
+            /* 菜单??加载丼?不判卡?，但把基准跟上，免得?出世界就诊???*/
+            last = g_beat;
+            idle = 0;
+            g_idle = 0;
+            continue;
+        }
+        const unsigned long long b = g_beat;
+        if (b != last) {
+            last = b;
+            idle = 0;
+            g_idle = 0;
+            continue;
+        }
+        ++idle;
+        g_idle = idle;
+        if (idle >= kLimit) {
+            g_fired = 1;
+            /* inval1 = 'WDOG'，好在报告里认出这是看门狗断的?不昜?崩溃??*/
+            (void)svcBreak(BreakReason_Assert, 0x57444F47ull,
+                           static_cast<u64>(idle));
+            svcExitThread();
+            for (;;) {
+            }
+        }
+    }
+}
+
+void Start() {
+    static bool s_done = false;
+    if (s_done) {
+        return;
+    }
+    s_done = true;
+
+    Handle th = INVALID_HANDLE;
+    /* v679: 0x3B -> 0x1C.
+     *
+     * 0x3B 昅?系统?低一档，??v678 那?卡?时看门狗?声不??—???合理??     * 解释就是它?饿?了：主线程一旦在忙等（spin），?有核对?占满，最??     * 优先级的线程永远排不上队，于昰?远走不到 svcBreak??     *
+     * 0x1C (28) 比游戏主线程常???0x2C (44) 高，能保证?调度；代价是??     * 250 ms 抢占???—??醒来叁??次整数比较和???sleep，开?叿?略??     * 这是"取证线程"该有的优先级：它比游戏重要，因为它存在的唸?盚?就是
+     * 在游戏不动的时??话??*/
+    Result rc = svcCreateThread(&th, reinterpret_cast<void*>(&Trampoline),
+                                nullptr, s_stack + sizeof(s_stack), 0x1C, -2);
+    if (R_FAILED(rc)) {
+        rc = svcCreateThread(&th, reinterpret_cast<void*>(&Trampoline), nullptr,
+                             s_stack + sizeof(s_stack), 0x2C, -2);
+    }
+    g_startRc = static_cast<unsigned>(rc);
+    if (R_FAILED(rc)) {
+        /* v680 DIAG: 建不起来也?留下证据。主线程直接 svcBreak??         * inval1 = 'WDFA'，inval2 = 原???Result —??报告里一眼看到错在哪??*/
+        if (kSelfTest) {
+            (void)svcBreak(BreakReason_Assert, 0x57444641ull,
+                           static_cast<u64>(rc));
+        }
+        return;
+    }
+    (void)svcStartThread(th);
+    (void)svcCloseHandle(th);
+}
+
+/* 主循环?帧调用一次?worldAlive 为假时不判卡死?? *
+ * v678: 线程在这里懒创建，不??main() 里?必须先进世??120 帧（?? 秒）—?? * 读档、菜单跳轁applet 切换都不会为?次用不上的线程创建付费?之后只?? * ?次，常驻。?果这??从没进过世界，就?为?程都不会建，这???v675
+ * 的?为?? *
+ * v681 DIAG: 触发条件改成"进游??30 ??（≈0.5 秒），不再看 worldAlive?? * v680 的自??行都没跑??—??玩?卡在加载页，worldRunning ?直是 false?? * 计数器根朸?动?加载页也有主循玜?跑，?以按帧数触发叻?把自?提前?? * 任何界面，不依赖能不能进世界??*/
+inline void Kick(bool worldAlive) {
+    g_beat = g_beat + 1ull;   /* volatile 上不能用 ++（C++20 起?弃用??*/
+    g_armed = worldAlive ? 1u : 0u;
+    /* v683: 边界写? —??worldAlive 为假，一帧都不数，绝不建线程??     *
+     * v682 把创建时机提前到"加载页? 30 ??，结果卡死在兔子 logo 页；
+     * v677 ??main() ?早期创建，卡在任天堂 splash。两次是同一丗???     * **游戏初?化完成之前创建线程，进程就会挂住**，与写在?代码无关??     *
+     * v678/v679 之所以能正常进农场玩，?因为它们昿?世界 120 帧后才建??     * 这条边界以后不再劼?线程叅?许诞生在?丷?经在跑的世界里??*/
+    if (!worldAlive) {
+        return;
+    }
+    static unsigned s_frames = 0;
+    if (s_frames < 120u && ++s_frames == 120u) {
+        Start();
+    }
+}
+
+}  // namespace wd
+
+/* v675: one-shot self-test.  Returns the raw Result of the first SVC, so the
+ * log can say whether this process is allowed to talk to lm at all (a retail
+ * npdm without the debug bit answers 0xF001 instead of 0). */
+
+/* v777: the plugin logging system is GONE.  All three macros are no-ops so
+ * the ~214 call sites compile to nothing (their arguments are not evaluated,
+ * which is safe: every one of them was a pure state read with no side effect).
+ * ringlog/sdlog/dbglog and the lib/log files are removed from the build; the
+ * on-screen diagnostic readout is untouched (release builds compile it out,
+ * local builds keep it -- the user asked for exactly that split). */
+#define LOGF(...) do { } while (0)
+#define LOGL(...) do { } while (0)
+#define LOGM(...) do { } while (0)
 
 /* v636: one line per hook, the first time that hook runs while no world exists.
  *
@@ -151,6 +310,13 @@ __attribute__((used)) settime::Request g_timeRequest{"SDV-SETTIME-01", 0u, 600};
  * create a second, distinct function and every call would be ambiguous. */
 void* MakeFreshString(void* src, const char16_t* text, int len);
 
+/* v742: defined with the backpack code, used by the GameMenu.update hook above
+ * it; same declaration-order reason as MakeFreshString. */
+void NoteGameMenuType(void* self);
+/* v754: the world update stands down while a menu is open, so opening the
+ * backpack (pad to 48) has to be driven from GameMenu.update. */
+void NoteBackpackOpen();
+
 /* v639: declared HERE, at global scope, for the same reason as MakeFreshString
  * above -- the definition sits past the point where the anonymous namespace
  * closes, and a declaration inside the namespace would name a second, distinct
@@ -176,8 +342,98 @@ namespace {
      * The warm-up still matters: opening fs while the game mounts the save is
      * SDLOG-1's hang. */
     unsigned s_stFrame = 0;
-    unsigned g_logWarmup = 0;
-    unsigned g_logEpoch = 0;
+
+    /* v695: which of the ~25 lines after the object sweep is the one that never
+     * returns.
+     *
+     * o-in / o-out bracket the whole vanilla Game1.update, and the per-object
+     * hook proves the sweep finished: four separate hangs all end on the same
+     * `o n=269 id=677 t=10,31`, and a frame that completes normally ends on
+     * exactly that line too.  So the object loop is innocent and the freeze is
+     * in what GameLocation.UpdateWhenCurrentLocation does next:
+     *
+     *   4197  objects.Unlock()
+     *   4199  if (Game1.gameMode == 3 && this == Game1.currentLocation)
+     *   4201..4220  ambient sounds: Game1.random.NextDouble() < 0.002 / 0.0005
+     *               / 0.00015 -> localSound("SpringBirds" / "crickets" /
+     *               "rainsound").  This is the ONLY part of the frame whose
+     *               timing is random, which is what "same spot, 60~80 s later,
+     *               never the same second" looks like.
+     *   4222  Vector2 tile = Game1.player.Tile;   <-- FIRST Game1.get_player
+     *   4236..4249  foreach (Farmer) farmerAdjacentAction(...)
+     *   4250  if (Game1.player != null) { ... CheckForSign ... }
+     *   4270..4281  animals.updateWhenCurrentLocation + animals.Remove
+     *   4282..4285  foreach (Building) building.Update(time)
+     *
+     * Nothing in 4199..4220 calls Game1.get_player, so the split is clean:
+     *   `gp` line with the full object count -> the frame got past the ambient
+     *       sound block, so the freeze is in the sign / animal / building tail
+     *   no `gp` line at all after 269 objects -> the frame died inside those
+     *       22 lines, and `localSound` is the prime suspect
+     *
+     * Recorded on change only, and never more than kGpMax lines per frame, so
+     * the 1 MiB ring still holds >2 s of history. */
+    unsigned s_gpSeen = 0;        /* object count at the last object hook */
+    unsigned s_gpMark = 0;        /* last value already written this frame */
+    unsigned s_gpLines = 0;       /* lines written this frame */
+    constexpr unsigned kGpFloor  = 200u;   /* below this: mid-sweep noise */
+    /* v697: 16 saturated every frame, so the count told us nothing.  Raised to
+     * 32 so a normal frame shows the true total, and each line now carries the
+     * CALLER offset (x30 - module base): that is what identifies which vanilla
+     * callsite read Game1.player, which the count alone could not. */
+    constexpr unsigned kGpMax    = 32u;
+
+    /* v698: FarmAnimal.updateWhenCurrentLocation bracket.
+     *
+     * Symbol-resolved from the v697 caller offsets (tools/whereis.py against
+     * .tmp/symtab_full.json):
+     *
+     *   0x14E7298/0x14E7474/0x14E7488 -> GameLocation.UpdateWhenCurrentLocation
+     *                                    (the 4222 / 4250 reads)
+     *   0x1971170 -> Network.FarmerCollection+Enumerator::.ctor   (21x per frame,
+     *                hang on the 7th)
+     *   0x11F0CA8 -> Buildings.Building::UpdateTransparency       (4x)
+     *
+     * A's own disassembly puts the animals MoveNext (List<KeyValuePair<long,
+     * FarmAnimal>>) before the buildings MoveNext, and the dying frame stopped
+     * inside the run of FarmerCollection enumerator constructions that follows
+     * them.
+     *
+     * v698 hooked FarmAnimal.updateWhenCurrentLocation (0x13AD820) and it fired
+     * zero times across 5367 frames -- the method has no direct BL caller in
+     * this build, so the animals MoveNext path never reaches it.  Dropped.
+     *
+     * v699 bracketed get_Count (0x1970B20) and it fired ZERO times over 5390
+     * frames while `gp` still showed ~20 ctor hits a frame.  So the ctor burst
+     * is not get_Count; it is GetEnumerator (0x1970C20), i.e. plain
+     * `foreach (Farmer f in farmers)` loops, ~20 a frame.
+     *
+     * v700 therefore brackets MoveNext (0x1971230) -- see s_origMoveNext.  A
+     * `mn` line carries the caller, so the enumeration sites are named
+     * outright, and a `mn` without `mx` (or a `mx v=1` with no next `mn`) says
+     * whether the hang is inside MoveNext or in the loop body. */
+
+    /* v688: last frame already marked from HookObjectUpdate().
+     *
+     * That hook fires once per world object per frame -- hundreds of times in a
+     * working farm -- so it cannot write an unconditional line.  Marking only
+     * the FIRST call of each frame is enough to answer the one question the
+     * v687 export could not: a hang between o-in and o-out stops the whole
+     * vanilla Game1.update, and this tells us whether the update ever reached
+     * the per-object pass.  No `obj` line after `o-in` means it hung earlier
+     * (location update / NPCs / debris / weather); `obj` present and nothing
+     * after it means it hung inside the object sweep -- which is exactly where
+     * a tractor that has been rewriting tile state would bite.
+     *
+     * File scope, never a function-local static: v684 proved a function-local
+     * static in this injected module spins in __cxa_guard. */
+    unsigned s_objMarkFrame = 0xFFFFFFFFu;
+    /* v689: world-object calls made in the current frame.  Reset at u0, bumped
+     * by HookObjectUpdate.  Lets the obj line carry "which object in the sweep"
+     * instead of only "the sweep started", which is what the v688 export
+     * needed and did not have: it could say the hang was inside the object
+     * sweep, but not where inside it. */
+    unsigned s_objCount = 0;
 
     /* v643: "returned to title" latch.
      *
@@ -767,7 +1023,7 @@ namespace {
      * which file is actually running is to look at the screen -- and twice now
      * a screenshot turned out to be an older build than the one that had just
      * been handed over.  Keep it equal to the `builds/vNNN-...` number. */
-    constexpr int kBuildNo = 659;
+    constexpr int kBuildNo = 792;
 
     constexpr int kMapStage = 327;
     /* The avatar block and its build tag both derive from this one constant, so
@@ -838,9 +1094,9 @@ namespace {
     static int g_pendingFast = 1;
     /* v305: the Mod page is a master switch with children.
      *
-     *   row 0     动画加速2倍     which = kOptIndex,  state from Options+0x24
-     *   row 1     启用拖拉机       the master
-     *   row 2..4  子开关           shown only while the master is on
+     *   row 0     动画加????    which = kOptIndex,  state from Options+0x24
+     *   row 1     吔?拖拉??      the master
+     *   row 2..4  子开??          shown only while the master is on
      *
      * Every row is a separate OptionsCheckbox appended to the vanilla options
      * list and swapped into the front of it while the Mod tab is current.  The
@@ -849,10 +1105,10 @@ namespace {
      * free. */
     /* v312: one row per tool family, plus an independent map row.
      *
-     *   row 0      动画加速2倍     which 35 -> Options+0x24 (the game's own)
+     *   row 0      动画加????    which 35 -> Options+0x24 (the game's own)
      *   row 1      地图增强         independent of the master
-     *   row 2      启用拖拉机       master
-     *   row 3..10  子开关           shown only while the master is on
+     *   row 2      吔?拖拉??      master
+     *   row 3..10  子开??          shown only while the master is on
      *
      * v313: 地图增强 moved from the bottom to row 2.  The page draws a fixed
      * number of rows and only scrolls if the game's own scroll state is left
@@ -881,11 +1137,16 @@ namespace {
      * away, the hook functions become unreferenced and -Werror=unused-function
      * fails the build.  (Same trap as kTractorActive.) */
     static const bool kGiftHint = true;
-    /* v656: 17 rows.  The 13 minecart rows (16..28) are gone -- the vanilla
+    /* v775: 21 rows.  The 13 minecart rows (16..28) are gone -- the vanilla
      * MineElevatorMenu-style cart menu now carries every destination, see
      * Data/Minecarts in romfs.  Keeping a second copy on this page was the
-     * v546 placeholder and nothing else. */
-    constexpr int kRowCount = 17;
+     * v546 placeholder and nothing else.
+     *
+     * v774 appended two rows after the sell-box button: a click-to-cycle walk
+     * speed button and an auto-fishing switch.  v775 adds two more buttons:
+     * tractor speed and tractor work range.  Like kRowKeep they all live
+     * outside the 16-bit row mask. */
+    constexpr int kRowCount = 21;
     constexpr int kRowMap = 1;
     constexpr int kRowMaster = 2;
     constexpr int kRowFirstSub = 3;
@@ -905,7 +1166,7 @@ namespace {
      * same preferences int, as an "off" flag so values written before this
      * build keep the HUD on. */
     constexpr int kRowHud = 12;
-    /* v446: 礼物口味提示 on/off -- the HUD 最爱 row, the calendar tooltip and
+    /* v446: 礼物口味提示 on/off -- the HUD ???row, the calendar tooltip and
      * the social page tooltip, all three from one switch.
      *
      * Same encoding as the HUD row: the bit means OFF.  A mask written by an
@@ -919,7 +1180,7 @@ namespace {
      * gift rows, one bit higher in both carriers (preferences bit 15,
      * disconnectDay bit 26) so a save written by an earlier build reads as on. */
     constexpr int kRowCrop = 14;
-    /* v656: 献祭物品提示 on/off -- the HUD bundle hint row (v629: "is the item
+    /* v656: 猥?物品提示 on/off -- the HUD bundle hint row (v629: "is the item
      * in my hand still wanted by a bundle").  Same "set = OFF" encoding as the
      * HUD / gift / crop rows, one bit higher in disconnectDay (bit 28, the
      * first free bit of byte 3 -- the keep ratio's nibble is at bits 12..15
@@ -937,9 +1198,29 @@ namespace {
      *
      * The value rides in the disconnectDay nibble (bits 12..15), not in the
      * 16-bit switch mask -- every bit of that one is taken. */
-    /* v526: the name is 自动售卖箱 (auto sell box) and the marker chest is a
+    /* v526: the name is 臊?唍???(auto sell box) and the marker chest is a
      * WHITE painted one -- see IsSellBox. */
     constexpr int kRowKeep = 16;
+    /* v774: walk speed, a click-to-cycle button just like kRowKeep.  Four
+     * steps (0=1x/vanilla, 1=2x, 2=4x, 3=8x) ride in disconnectDay bits
+     * 29..30; an older save reads 0 = vanilla, so an update never silently
+     * speeds anyone up. */
+    constexpr int kRowSpeed = 17;
+    /* v774: auto fishing, an ordinary switch riding disconnectDay bit 31.
+     * Set = ON; an older save reads 0 = off. */
+    constexpr int kRowFish = 18;
+    /* v775: tractor speed, a click-to-cycle button just like kRowSpeed.
+     * 0=1x (vanilla horse speed), 1=2x, 2=4x, 3=8x.  It patches the horse
+     * bonus constant in Farmer.getMovementSpeed, so walking is untouched.
+     * Stored in the UPPER half of the preferences int (bits 16..17), the only
+     * carrier left: disconnectDay's 32 bits are all spoken for now. */
+    constexpr int kRowTractorSpeed = 19;
+    /* v775: tractor work range, also a click-to-cycle button.  Steps are
+     * 0=1x1, 1=3x3 (the old fixed value), 2=5x5.  The ZL + D-pad up/down
+     * combo changes the same value in play; the button is there so the
+     * current setting is visible in the menu and can be changed there too.
+     * Stored in preferences bits 18..19. */
+    constexpr int kRowTractorRange = 20;
     /* v314: THE WHOLE BITMAP LIVES IN ONE INT FIELD.
      *
      * Borrowing one bool per switch is what broke v312: two of the ten were
@@ -971,7 +1252,7 @@ namespace {
     constexpr uintptr_t kOptListGrowOff = SDV_OFF(kOptListGrowOff, 0x1711430u);
     constexpr unsigned kMaskTag = 0x4000u;
     constexpr unsigned kMaskBits = 0xFFEu;   /* bits 1..11 */
-    /* v469: 动画加速2倍 (row 0) rides in bit 0, the one bit of this int that
+    /* v469: 动画加????(row 0) rides in bit 0, the one bit of this int that
      * was still free (14 = tag, 1..11 = rows, 12 HUD, 13 gift, 15 crop).
      *
      * It needs a carrier at all because row 0 is the game's own option: its
@@ -995,6 +1276,16 @@ namespace {
     /* v453: the crop-label switch, bit 15 -- the last free bit of this int
      * (14 is the tag, 1..11 the row mask, 12 HUD, 13 gift). */
     constexpr unsigned kMaskCropOffBit = 0x8000u;
+    /* v775: disconnectDay's byte 3 is completely full now (bits 24 HUD,
+     * 25 gift, 26 crop, 27 anim, 28 bundle, 29..30 walk speed, 31 fishing),
+     * so the tractor settings ride in the UPPER half of this preferences int.
+     * Bits 0..15 are the switch mask/tag; 16..17 = tractor speed step,
+     * 18..19 = tractor range step, bit 20 = "these two are ours".  A value
+     * without bit 20 was written by an older build and must keep the
+     * defaults (1x speed, 3x3 range). */
+    constexpr unsigned kMaskTractorSpeedShift = 16u;
+    constexpr unsigned kMaskTractorRangeShift = 18u;
+    constexpr unsigned kMaskTractorValidBit = 0x00100000u;
     static unsigned s_fileMask = kMaskBits;
     static unsigned s_fileMaskOk = 0;
     /* v385: serialisation-chain diagnostic (read-only). */
@@ -1083,7 +1374,7 @@ namespace {
     static int s_origCount = 0;
     static unsigned s_shrinkState = 0;   /* 0 = not shrunk, 1 = shrunk */
     /* v326: how many rows the current shrink was built for.  The row set
-     * changes when 启用拖拉机 is toggled, and the list has to be rebuilt for
+     * changes when 吔?拖拉??is toggled, and the list has to be rebuilt for
      * the new count -- that is the collapse/expand. */
     static int s_shrinkCount = -1;
     /* v318: what the tab/page plumbing looks like right now, for the readout.
@@ -1107,7 +1398,7 @@ namespace {
     /* Per-row state, read straight out of +0x51 each frame.  Rows 1..10 are
      * seeded from the file at boot; row 0 is the game's own option. */
     static unsigned g_rowOn[kRowCount] =
-        {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     static void* g_ourElem = nullptr;   /* row 0, the HUD readout reads this */
     /* Mirror of g_rowOn[kRowMaster], used by every tractor hook. */
     static unsigned g_tractorOn = 1;
@@ -1139,6 +1430,27 @@ namespace {
      * default that cannot destroy items. */
     static unsigned s_keepPct = 0;
     static unsigned s_keepRelabel = 0;   /* draw hook: label needs rebuilding */
+    /* v774: the two cheat settings.  s_speedIdx is 0=1x (vanilla), 1=2x,
+     * 2=4x, 3=8x; s_fishOn is 0/1.  Both start at the safe value and are
+     * overwritten only by a save that carries our marker. */
+    static unsigned s_speedIdx = 0;
+    static unsigned s_fishOn = 0;
+    static unsigned s_speedRelabel = 0;
+    /* v775: tractor settings.  Defaults are vanilla speed and the old 3x3
+     * range (step 1), and are kept unless a preferences value carries our
+     * own marker bit. */
+    static unsigned s_tractorSpeedIdx = 0;
+    static unsigned s_tractorRangeIdx = 1;
+    static unsigned s_tractorSpeedRelabel = 0;
+    static unsigned s_tractorRangeRelabel = 0;
+    /* The tractor half of the preferences int, staged into g_savedMask
+     * everywhere that value is rebuilt.  Forgetting one rebuild site makes
+     * toggling an unrelated switch drop these two settings on the next save. */
+    static unsigned TractorPrefBits() {
+        return kMaskTractorValidBit |
+               ((s_tractorSpeedIdx & 3u) << kMaskTractorSpeedShift) |
+               ((s_tractorRangeIdx & 3u) << kMaskTractorRangeShift);
+    }
     /* v469: and for the animation row, out of bit 0 (bit 27 of disconnectDay).
      * Separate from g_rowOn[0] on purpose: g_rowOn[0] tracks the LIVE option
      * byte (the checkbox), this is what the file said. */
@@ -1462,7 +1774,7 @@ namespace {
      * (0x7C438F0/0x7C43900) and SIX exception-handler regions whose landing
      * pads are 0x7C43910/0x7C43920.  This project's own rule (TECHNIQUES.md
      * and BRIEF_FOR_GPT.md) is that a managed exception thrown from inside a
-     * native hook hangs the console -- "游戏卡死、系统正常、音乐停" is exactly
+     * native hook hangs the console -- "游戏卡?、系统?常?音乐停" is exactly
      * that signature, nine times.
      *
      * So v226 asks one question, and only one: DOES CALLING THE CTOR AT ALL
@@ -1578,7 +1890,7 @@ namespace {
     /* ---- v229: and put OUR checkbox in the slot that survives ----
      *
      * v228 answered its question on hardware: the Mod tab showed one row (the
-     * first vanilla option, "概述："), the Options tab came back with all 41 and
+     * first vanilla option, "概述??), the Options tab came back with all 41 and
      * scrolled normally, and going back to Mod showed one row again.  So (b) is
      * innocent -- a one-entry `options` list does not kill the page, even when
      * the page is the game's own.  That leaves (a), the object being ours.
@@ -1601,13 +1913,16 @@ namespace {
      * native static, and a C++ static is not a GC root -- that is precisely
      * the mistake that produced nine freezing builds.
      *
-     * The player sees, on the Mod tab, a single row: our "动画加速2倍" checkbox.
+     * The player sees, on the Mod tab, a single row: our "动画加???? checkbox.
      * The Options tab is untouched: same 41 vanilla rows plus the checkbox at
      * the end, exactly as in v227.
      *
      * Set this to false to get v228's behaviour back (one vanilla row). */
     constexpr bool kOurElemOnMod = true;
     constexpr uintptr_t kGameMenuUpdateOff = SDV_OFF(kGameMenuUpdateOff, 0x17981F0u);
+    /* v755: MenuWithInventory.update -- the base every chest/shop/fridge menu
+     * calls, so the 48-slot padding also happens on those screens. */
+    constexpr uintptr_t kMenuWithInvUpdateOff = SDV_OFF(kMenuWithInvUpdateOff, 0x72221FCu);
     /* v219: there is deliberately NO hook on GameMenu.draw 0x17984B0.
      *
      * v218 hooked it and called DrawString at its tail to paint our tab's
@@ -1667,6 +1982,69 @@ namespace {
     constexpr bool kBiggerBackpack = true;
     constexpr uintptr_t kGrowInventoryOff = SDV_OFF(kGrowInventoryOff, 0x13C3E50u);
     constexpr unsigned kMaxItemsOff = SDV_OFF(kMaxItemsOff, 0x570u);
+    /* v740: Farmer+0x1E0 is the inventory object the game's own grow routine
+     * pads with nulls (see the comment above).  Read-only probe target. */
+    constexpr unsigned kFarmerItemsOff = SDV_OFF(kFarmerItemsOff, 0x1E0u);
+    /* StardewValley.Inventories.Inventory's own methods.  Moved up here in
+     * v741 because MaybeShrinkBackpack (defined with the backpack code) needs
+     * them; they were declared much later before. */
+    constexpr uintptr_t kInvCountOff        = SDV_OFF(kInvCountOff,        0x15A7A00u);
+    constexpr uintptr_t kInvGetItemOff      = SDV_OFF(kInvGetItemOff,      0x15A7A20u);
+    constexpr uintptr_t kInvSetItemOff      = SDV_OFF(kInvSetItemOff,      0x15A7A40u);
+    /* v741: Inventory.GetRange(int index, int count) and OverwriteWith(...).
+     * Both were read off the game's own code, not guessed:
+     *   0x15A7C20  GetRange: `new List<Item>(capacity)` (0xD81620) then
+     *              impl[i] (dispatch slot 0x200) + List.Add (0xD81890) per item
+     *   0x15A7BE0  OverwriteWith: tail-calls impl slot 0x260
+     * and 0x13BF110 (Farmer.setInventory) calls OverwriteWith then pads to
+     * MaxItems -- i.e. "replace every slot" is the path the game itself uses
+     * when it loads a player, so shrinking through it keeps the container
+     * consistent (the v723 lesson was hand-editing a NetCollection's arrays). */
+    constexpr uintptr_t kInvGetRangeOff     = SDV_OFF(kInvGetRangeOff,     0x15A7C20u);
+    constexpr uintptr_t kInvOverwriteOff    = SDV_OFF(kInvOverwriteOff,    0x15A7BE0u);
+    /* v742: the drawer for the 4th row while the backpack is closed.
+     *   Farmer.get_team            0x70A4B54  (AOT metadata)
+     *   FarmerTeam.GetOrCreateGlobalInventory 0x70BFCC0
+     *   Inventory.Add              0x15A9380  (the game's own grow loop uses it)
+     *   GameMenu.currentTab        +0x68      (0 = the inventory page)
+     * The key is built from the game's own static string, so nothing here
+     * allocates a string the GC cannot see -- the dictionary roots ours. */
+    constexpr uintptr_t kInvAddOff          = SDV_OFF(kInvAddOff,          0x15A9380u);
+    constexpr uintptr_t kFarmerGetTeamOff   = SDV_OFF(kFarmerGetTeamOff,   0x70A4B54u);
+    constexpr uintptr_t kTeamGlobalInvOff   = SDV_OFF(kTeamGlobalInvOff,   0x70BFCC0u);
+    constexpr uintptr_t kJunimoInvKeyOff    = SDV_OFF(kJunimoInvKeyOff,    0xC95B568u);
+    /* v746: Farmer maxItems has to be written through the game's own setter.
+     * Writing the NetInt's value slot (+0x68) is visible to our reads but the
+     * SAVE wrote the old 48 back -- the setter is 0x13B8420 (set_MaxItems calls
+     * it: `bl 0x13b8420` right after reading the value). */
+    constexpr uintptr_t kFarmerSetMaxItemsOff = SDV_OFF(kFarmerSetMaxItemsOff, 0x13B8420u);
+    /* v746: the drawer key.  v745 built it with MakeFreshString and it
+     * serialised as an EMPTY string, so GetOrCreateGlobalInventory("") handed
+     * back the game's own default container.  v746 tried Farmer.slotName
+     * (+0x2E8) and that field is null until something sets it ("no key
+     * string" 4930 times in the log).  v747 uses Character.name (kCharNameOff,
+     * already declared) and Farmer.farmName (+0x2D0): both are NetStrings the
+     * save always fills. */
+    constexpr unsigned kFarmerFarmNameOff = SDV_OFF(kFarmerFarmNameOff, 0x2D0u);
+    /* v769: Farmer.isInBed -- flips when the player climbs into bed, which is
+     * the last reliable moment before the day's save. */
+    constexpr unsigned kFarmerInBedOff = SDV_OFF(kFarmerInBedOff, 0x658u);
+    /* v772: Farmer.timeWentToBed (+0x268, NetInt).  Set by GameLocation.startSleep
+     * -- i.e. only when the player actually answers "yes" to the bed -- and reset
+     * in dayupdate.  isInBed, by contrast, flips the moment the farmer *stands*
+     * on a bed tile, so answering "no" used to stash the fourth row anyway. */
+    constexpr unsigned kFarmerTimeWentToBedOff = SDV_OFF(kFarmerTimeWentToBedOff, 0x268u);
+    /* v770: FarmerTeam.globalInventories (+0xC8, from symtab fields) and the
+     * concrete NetStringDictionary<Inventory, NetRef<Inventory>>::TryGetValue
+     * that GetOrCreateGlobalInventory itself calls.  0x70BFCC0 is a thunk
+     * (`ldr x1,[x1]; b 0x1414320`); inside that body the dictionary lookup is
+     * `bl 0x1430140`, with the inner dictionary at [[team+0xC8]+0x58].
+     *
+     * TryGetValue does NOT create the entry -- which is the whole point:
+     * "was the fourth row bought?" has to be answerable without making the
+     * answer yes.  That is what GetOrCreateGlobalInventory can never do, and
+     * why the drawer could not be used as the flag before. */
+    constexpr unsigned kFarmerSlotNameOff = SDV_OFF(kFarmerSlotNameOff, 0x2E8u);
     constexpr int kVanillaMaxItems = 36;
     constexpr int kBigMaxItems = 48;
     constexpr uintptr_t kStrEqualsOff = SDV_OFF(kStrEqualsOff, 0x3943F0u);
@@ -2099,8 +2477,8 @@ namespace {
      * Options page, so a half-finished build degrades instead of pointing the
      * menu at an index that does not exist. */
     static volatile unsigned s_pageReady = 0;
-    static void* s_modElemLabel = nullptr; /* managed "动画加速2倍" */
-    static void* s_modElem2Label = nullptr; /* managed "自动打怪" (v303) */
+    static void* s_modElemLabel = nullptr; /* managed "动画加???? */
+    static void* s_modElem2Label = nullptr; /* managed "臊?打?? (v303) */
     /* v220: our page object itself, so the per-frame guard can reach its
      * currentItemIndex without going through `pages`. */
     static void* s_modPage = nullptr;
@@ -2526,7 +2904,6 @@ namespace {
     /* v510: bush reset failures (capped log). */
     static unsigned s_bushResetFail = 0;
     /* v343: file-store open attempts, drawn on the readout (rows 16/17). */
-    static unsigned s_logTry = 0;
     static unsigned s_dbgRegChests = 0;
     /* v529: DIAGNOSTIC (temporary).  The two colour fields of the registered
      * chest nearest to the player, sampled once per automation pass and shown in
@@ -2573,7 +2950,7 @@ namespace {
      * vanilla crop (or the read failed).  Written by the probe, read by the
      * draw and by the string builder. */
     static const char16_t g_bushNameTea[] = u"\u8336\u6811";        /* 茶树 */
-    static const char16_t g_bushNameBerry[] = u"\u6D46\u679C\u4E1B"; /* 浆果丛 */
+    static const char16_t g_bushNameBerry[] = u"\u6D46\u679C\u4E1B"; /* 浆果??*/
     static const char16_t g_fruitTreeName[] = u"\u679C\u6811";      /* 果树 */
     static const char16_t g_giantCropName[] = u"\u5DE8\u5927\u4F5C\u7269"; /* 巨大作物 */
     /* v499: fruit count / bush size for the extra tile probes. */
@@ -2719,7 +3096,7 @@ namespace {
 
     /* v293 -- walk-speed diagnostics.
      *
-     * The 走路加速 cheat is an Atmosphere code patch on the float constant that
+     * The 走路加??cheat is an Atmosphere code patch on the float constant that
      * Farmer.getMovementSpeed builds at 0x13DA0BC / 0x13DA0C0 (see
      * docs/CHEATS.md).  Two words, and the multiplier is readable straight out
      * of them:
@@ -2769,17 +3146,371 @@ namespace {
     constexpr uintptr_t kSpeedConstWord1Off = SDV_OFF(kSpeedConstWord1Off, 0x13DA0C0u);
 
     void* HookGetPlayer(void* a0) {
+        /* v697: x30 at entry is the caller's return address, i.e. the vanilla
+         * code site that read Game1.player.  Read before anything else can
+         * clobber it.  Reported as an offset from the module base so the value
+         * is stable across boots and comparable to the numbers in offsets.hpp. */
+        unsigned long long lr = 0;
+        asm volatile("mov %0, x30" : "=r"(lr) :: "memory");
+        /* v698: two frames further up, via the AArch64 frame chain.
+         *
+         * At get_player's entry x29 still holds the CALLER's frame pointer
+         * (the hook runs before get_player's own prologue).  A standard frame
+         * record is [x29] = previous frame pointer, [x29 + 8] = return
+         * address, so:
+         *
+         *   lr        = instruction in C after `bl get_player`   (level 1)
+         *   [fp + 8]  = instruction in B after `bl C`            (level 2)
+         *   [fp2 + 8] = instruction in A after `bl B`            (level 3)
+         *
+         * v697 localized the hang to a burst of ~19 identical level-1 sites
+         * (0x1971170) per frame, i.e. a loop body that reads Game1.player once
+         * per iteration, dying on the 7th iteration.  Level 2 says which
+         * vanilla loop drives it, which the level-1 address alone cannot.
+         *
+         * Everything is bounds-checked against the live stack pointer, because
+         * a bogus x29 would turn a diagnostic build into a data abort. */
+        unsigned long long fp = 0, sp = 0;
+        asm volatile("mov %0, x29" : "=r"(fp) :: "memory");
+        asm volatile("mov %0, sp" : "=r"(sp) :: "memory");
+        unsigned long long lr2 = 0, lr3 = 0;
+        (void)lr2; (void)lr3;
+        if (fp > sp && fp - sp < 0x10000ull && (fp & 7ull) == 0) {
+            const unsigned long long prev = *reinterpret_cast<unsigned long long*>(fp);
+            lr2 = *(reinterpret_cast<unsigned long long*>(fp) + 1);
+            if (prev > sp && prev - sp < 0x20000ull && (prev & 7ull) == 0 &&
+                prev > fp) {
+                lr3 = *(reinterpret_cast<unsigned long long*>(prev) + 1);
+            }
+        }
         HIT_NO_WORLD(getplayer);
         if (MenuIsUp()) {
             return s_origGetPlayer(a0);
         }
         void* player = s_origGetPlayer(a0);
-        s_hits++;
-        if (s_hits <= 3) {
-            Logging.Log(EXL_LOG_PREFIX "stage2: get_player #%u arg=%p player=%p",
-                        s_hits, a0, player);
+        /* v696: count the calls instead of de-duplicating them.
+         *
+         * v695 wrote at most one `gp` line per frame, which answered "did the
+         * frame get past the ambient-sound block" (yes -- the hang frame has a
+         * `gp` line) but could not answer the next question, because
+         * GameLocation.UpdateWhenCurrentLocation reads Game1.player TWICE after
+         * that block:
+         *
+         *   4222  Vector2 tile = Game1.player.Tile;      <-- call #1
+         *   4250  if (Game1.player != null) { ... }      <-- call #2
+         *
+         * with the whole farmers/farmerAdjacentAction loop in between, then
+         * CheckForSign (4250..4268), animals (4270..4281) and buildings
+         * (4282..4285).  The `k=` field is the ordinal, so the dying frame
+         * says exactly which of those it reached:
+         *
+         *   last k == 1 -> died between 4222 and 4250: objects.TryGetValue,
+         *                  farmerAdjacentAction or the sign/touch tail.  Those
+         *                  are all no-ops for this farm's object set (no
+         *                  (O)463/464, no (BC)29), which would leave a failure
+         *                  inside NetCollection itself -- i.e. the collection was
+         *                  mutated under the foreach.
+         *   last k >= 2 -> died after 4250: CheckForSign, animals, or
+         *                  Building.Update (which adds a chimney sprite to
+         *                  temporarySprites every chimneyTimer tick).
+         */
+        if (kDiagHot && s_gpSeen >= kGpFloor && s_gpLines < kGpMax) {
+            ++s_gpLines;
+            const unsigned long long b = static_cast<unsigned long long>(g_base);
+            auto rel = [b](unsigned long long a) -> unsigned {
+                return (b != 0 && a > b) ? static_cast<unsigned>(a - b) : 0u;
+            };
+            (void)rel;
         }
+        s_hits++;
         return player;
+    }
+
+    /* v700: bracket FarmerCollection+Enumerator::MoveNext (0x1971230).
+     *
+     * v699 hooked FarmerCollection::get_Count (0x1970B20) and it fired ZERO
+     * times over 5390 frames, while `gp` kept showing ~20 ctor hits a frame.
+     * That settles where the ctor calls come from: not get_Count (which also
+     * constructs an enumerator just to count), but GetEnumerator (0x1970C20)
+     * -- i.e. the ~20 per frame are plain `foreach (Farmer f in farmers)`
+     * loops, and it is MoveNext / the loop body that matters.
+     *
+     *   mn i= ordinal this frame, c= caller (return address offset)
+     *   mx i= same ordinal, v= MoveNext's bool
+     *
+     * Readings:
+     *   `mn` with no `mx`            -> stuck inside MoveNext itself
+     *   `mx v=1` then no next `mn`   -> stuck in the foreach body, i.e.
+     *                                   between two MoveNext calls
+     *   both missing after ctor #7   -> stuck before the loop even starts
+     *
+     * The `c=` field on each `mn` names every code site doing the enumeration,
+     * so the next build can hook the one that matters.  Behaviour unchanged:
+     * the original runs and its bool is returned. */
+    using MoveNextFn = bool (*)(void*);
+    MoveNextFn s_origMoveNext = nullptr;
+    unsigned s_mnCount = 0;      /* MoveNext calls entered this frame */
+    unsigned s_mnFrame = 0;      /* frame the counter belongs to */
+
+    bool HookMoveNext(void* self) {
+        if (s_origMoveNext == nullptr) {
+            return false;
+        }
+        if (!kDiagHot) {
+            return s_origMoveNext(self);
+        }
+        if (s_mnFrame != s_stFrame) {
+            s_mnFrame = s_stFrame;
+            s_mnCount = 0;
+        }
+        const unsigned idx = ++s_mnCount;
+        (void)idx;
+        unsigned long long lr = 0;
+        asm volatile("mov %0, x30" : "=r"(lr) :: "memory");
+        const unsigned long long b = static_cast<unsigned long long>(g_base);
+        const unsigned rel = (b != 0 && lr > b) ? static_cast<unsigned>(lr - b) : 0u;
+        (void)rel;
+        const bool r = s_origMoveNext(self);
+        return r;
+    }
+
+    /* v704: the tile-collision enumeration that follows the type test.
+     *
+     * v703 pinned the stop one call further than v702 and produced a surprise:
+     *
+     *   tg = 0   the lazy getter 0x14B262C was "never entered"
+     *   cg = 197 / cr = 197, every cr returning 0x0
+     *
+     * The missing tg was a plain off-by-one in my own filter: `bl` stores the
+     * address of the NEXT instruction in x30, so the getter is entered with
+     * x30 = 0x14DBFF8, not 0x14DBFF4.  The 197 `cg` hits are the proof that
+     * the getter did run: its tail-call `b 0xACC` carries x30 = 0x14DBFF8
+     * straight into castclass, and only the getter's own tail-call can produce
+     * that value.  The cast always returns null, so `this` is simply not of
+     * that type -- another dead end, not a clue.
+     *
+     * Walking the code after it:
+     *
+     *   0x14DBFF8  cbz x20, 0x14DC010       both branches land at 0x14DC010
+     *   0x14DC010  tbz w28,#0, ...
+     *   0x14DC01C  ~25 instructions of pure stack/register shuffling
+     *   0x14DC0D8  bl 0x1B36660   TileCollisionCollection::Test
+     *   0x14DC0E0  bl 0x1B366E0   TileCollisionCollection::GetEnumerator
+     *   0x14DC114  bl 0x1B369B0   TileCollisionCollection+Enumerator::MoveNext
+     *   0x14DC118  tbz w0,#0, ...  the `while (e.MoveNext())` test
+     *
+     * Shuffling cannot block, so the stop has to be at Test, GetEnumerator, or
+     * inside the tile loop.  Only MoveNext is safe to hook of those three:
+     * Test takes struct arguments on the stack and GetEnumerator returns its
+     * struct through x8, so wrapping either would silently corrupt the call.
+     * MoveNext takes a single `Enumerator*`, which is exactly what x0 holds.
+     *
+     *   w1 i=  iteration ordinal this frame, f= frame
+     *   w2 i=  same ordinal, v= MoveNext's bool
+     *
+     * Reading:
+     *   w1 with no w2           -> parked inside TileCollisionCollection's
+     *                              MoveNext, i.e. in the bucket data itself
+     *   w1/w2 pairs, never endl -> the tile loop no longer terminates: the
+     *                              collision collection is growing every frame
+     *   no w1 at all            -> parked in Test / GetEnumerator before the
+     *                              loop, and the next build needs an assembly
+     *                              forwarder to wrap Test without touching its
+     *                              stack arguments
+     */
+    bool RangeReadable(const void* p, size_t bytes);
+
+    using BoolFn = bool (*)(void*);
+    using PtrFn1 = void* (*)(void*);
+    using PtrFn2 = void* (*)(void*, void*);
+
+    BoolFn s_origIsGenLevel = nullptr;
+    PtrFn2 s_origCast = nullptr;
+    BoolFn s_origTileMoveNext = nullptr;
+
+    constexpr unsigned kCallIsGenLevel = 0x14DBDF8u;
+    constexpr unsigned kCallTileMoveNext = 0x14DC118u;
+
+    /* x30 in a hook handler is the address the hooked call returns to, i.e.
+     * the game code that made the call, rebased to a module offset. */
+    unsigned CallerRel() {
+        unsigned long long lr = 0;
+        asm volatile("mov %0, x30" : "=r"(lr) :: "memory");
+        const unsigned long long b = static_cast<unsigned long long>(g_base);
+        return (b != 0 && lr > b) ? static_cast<unsigned>(lr - b) : 0u;
+    }
+
+    bool HookIsGenLevel(void* self) {
+        if (s_origIsGenLevel == nullptr) {
+            return false;
+        }
+        if (!kDiagHot) {
+            return s_origIsGenLevel(self);
+        }
+        const bool watch = (CallerRel() == kCallIsGenLevel);
+        if (watch) {
+        }
+        const bool r = s_origIsGenLevel(self);
+        if (watch) {
+        }
+        return r;
+    }
+
+    /* v705 widens both filters.
+     *
+     * v704 hooked the tile MoveNext with a single-caller filter (0x14DC118)
+     * and the answer was that the tile loop is innocent: 1108 enters, 1108
+     * returns, all paired, and the dying frame ends on `w2 i=2 v=0` -- the
+     * enumerator ran out normally after one element.
+     *
+     * Following the code past that point turned up something the narrow
+     * filter had hidden: isCollidingPosition runs the same
+     * Test -> GetEnumerator -> while(MoveNext) sequence a SECOND time, on a
+     * different rectangle, at
+     *
+     *   0x14DC4E8  bl 0x1B36660   TileCollisionCollection::Test
+     *   0x14DC4F0  bl 0x1B366E0   GetEnumerator   (slot sp+0x1f8 again)
+     *
+     * whose MoveNext call site is a different offset, so v704 never logged it.
+     * The hang may simply be sitting in the second loop.
+     *
+     * So the MoveNext hook now speaks for EVERY caller and carries `c=` so the
+     * two loops are told apart by their call site instead of guessed at.
+     *
+     *   w1 i= ordinal  f= frame  c= caller offset
+     *   w2 i= same ordinal        v= the bool it returned
+     *
+     * Second, castclass (0xACC) is logged for the whole GameLocation range,
+     * not just 0x14DBFF8.  It is called again at 0x14DC414 (caller 0x14DC418)
+     * with a different class, between the first loop and the second, and 0xACC
+     * is a class-hierarchy walk: if a class chain in metadata ever became
+     * cyclic it would spin there forever with no erpt and HOME still alive.
+     * `xg` with no `xr` would be that, caught in the act.
+     *
+     * Both are capped per frame so the ring keeps a usable window. */
+    constexpr unsigned kLocLo = 0x14A0000u;
+    constexpr unsigned kLocHi = 0x14F0000u;
+
+    unsigned s_cxCount = 0;
+    unsigned s_cxFrame = 0;
+
+    /* v715: break the warp loop by capping repeated castclass from inside
+     * isCollidingWithWarp.  The death frames show the same Warp object
+     * castclassed 20+ times in one call, meaning the loop cycles without
+     * advancing.  After kCastMax repeats, return null so the code takes the
+     * "not this type" path, which increments the index and moves on.
+     *
+     * This preserves warp transitions: the first kCastMax iterations run
+     * normally, and only a genuinely stuck loop gets its cast broken. */
+    /* v718: castclass cap REMOVED. */
+
+    void* HookCast(void* obj, void* klass) {
+        if (s_origCast == nullptr) {
+            return nullptr;
+        }
+        if (!kDiagHot) {
+            return s_origCast(obj, klass);
+        }
+        const unsigned c = CallerRel();
+        const bool main = (c == 0x14DBFF8u);
+
+        /* v718: NO CAP.  The repeated castclass at 0x14D7AC4 checks
+        * the function arg4 against a class on every loop iteration.
+        * That is normal, not a hang. */
+        bool watched = false;
+        (void)watched;
+        if (s_cxFrame != s_stFrame) {
+            s_cxFrame = s_stFrame;
+            s_cxCount = 0;
+        }
+        if (main) {
+            watched = true;
+        } else if (c >= kLocLo && c < kLocHi && s_cxCount < 24) {
+            ++s_cxCount;
+            watched = true;
+        }
+        void* const r = s_origCast(obj, klass);
+        return r;
+    }
+
+    /* v706: isCollidingWithWarp ENTRY counter.
+     *
+     * v705 ended inside GameLocation::isCollidingWithWarp+0xF4 (0x14D7AC4):
+     * castclass on the first warp of the list, again and again, same object and
+     * same class every time, until the per-frame log cap.  The frame never
+     * advances after that.
+     *
+     * Two shapes fit that trace and they need different fixes:
+     *   - the loop inside isCollidingWithWarp spins (index never advances), or
+     *   - its CALLER loops and each call restarts at warp 0.
+     * Counting entries per frame answers it: one call per frame is normal, a
+     * storm of them means the caller is looping.
+     *
+     * Only thresholds are logged (16 / 256 / 1024 per frame), so a storm costs
+     * three lines instead of filling the ring. */
+    static void* (*s_origIcw)(void*, void*, void*, void*) = nullptr;
+    unsigned s_iwCount = 0;
+    /* 24 identical asks while mounted -- roughly half a second of being pinned
+     * in one place at 60 fps.  Lower it if the freeze ever beats the counter;
+     * raise it if riding-through-warp feels too sensitive. */
+    constexpr unsigned kIwStuckAsks = 24u;
+    unsigned s_iwFrame = 0;
+    unsigned s_iwLogged = 0;
+
+    /* v720: read-only dump of a location's warps list, once per second.
+     *
+     * The v719 hardware log (sdv_modlog.txt) shows the frame stuck inside
+     * isCollidingWithWarp right after the 24-per-frame castclass cap.  The
+     * castclass object is the constant Farmer argument, so the loop's element
+     * is invisible in the log.  Dump the list count and each warp's X/Y/
+     * TargetName here, before the vanilla call: if the count is absurd the
+     * loop can never finish; if one warp's fields are wrong it is named
+     * directly.  Nothing is written to the game, and the caller's behaviour
+     * is unchanged. */
+
+    void* HookIcw(void* self, void* a, void* b, void* c) {
+        if (s_origIcw == nullptr) {
+            return nullptr;
+        }
+        if (!kDiagHot) {
+            return s_origIcw(self, a, b, c);
+        }
+        if (s_iwFrame != s_stFrame) {
+            s_iwFrame = s_stFrame;
+            s_iwCount = 0;
+            s_iwLogged = 0;
+        }
+        ++s_iwCount;
+        /* v718: NO BYPASS, NO CAP.  isCollidingWithWarp runs untouched. */
+        return s_origIcw(self, a, b, c);
+    }
+
+
+    /* v718: Warp::get_X hook REMOVED. */
+
+    unsigned s_twCount = 0;
+    unsigned s_twFrame = 0;
+
+    bool HookTileMoveNext(void* self) {
+        if (s_origTileMoveNext == nullptr) {
+            return false;
+        }
+        if (!kDiagHot) {
+            return s_origTileMoveNext(self);
+        }
+        if (s_twFrame != s_stFrame) {
+            s_twFrame = s_stFrame;
+            s_twCount = 0;
+        }
+        if (s_twCount >= 96) {
+            return s_origTileMoveNext(self);
+        }
+        const unsigned idx = ++s_twCount;
+        (void)idx;
+        const unsigned c = CallerRel();
+        (void)c;
+        const bool r = s_origTileMoveNext(self);
+        return r;
     }
 
     /* Calibration state, derived from vanilla's own portrait placement.
@@ -2894,7 +3625,82 @@ namespace {
      * menu is up.  If the menu is still on screen when the game freezes, this
      * is where to look. */
     static const bool kDiagNoAuto = false;   /* skip AutoTractorUse   */
-    static const bool kDiagNoFix  = false;   /* skip FixTractorSprite */
+    /* v692 DIAGNOSTIC -- ON: ride the tractor, but never touch the tool.
+     *
+     * Where we stand after v691 (axe radius 0 = one tile per pass):
+     *
+     *   - the session that hung chopped nothing at all: the tractor drove
+     *     over empty tiles, the farm's object count stayed at 267 from start
+     *     to finish, and every `o` line proved it.  So neither the 3x3 burst
+     *     nor "too many trees/grass at once" is the trigger.
+     *   - a 5-minute session standing and walking around the farm, never
+     *     mounting the tractor, did not hang and logged 175 clean frames
+     *     (u0..o-out balanced, 268 objects each, zero `tr` lines).
+     *
+     * So the trigger needs the tractor.  This flag separates the two halves
+     * inside that: with it on, AutoTractorUse() is not called at all, while
+     * MaintainTractorPresence() and FixTractorSprite() keep running.  Riding,
+     * movement, the mount, the NPC and its sprite are all unchanged -- the
+     * only thing missing is the tool application itself.
+     *
+     *   still hangs -> not the tool code; the mounted/driving state is enough.
+     *   no longer    -> it is inside AutoTractorUse: level bump/restore,
+     *                   stamina restore, BumpSwing, sounds, callTool or
+     *                   performToolAction.  Bisect those next.
+     *
+     * Deliberately NOT reusing kDiagNoAuto: that one also switches off
+     * MaintainTractorPresence, which would make this a two-variable test. */
+    static const bool kDiagNoToolUse = false;  /* v724: restore AutoTractorUse */
+    /* v693 DIAGNOSTIC -- ON: never hand-shrink the characters list on mount.
+     *
+     * What v692 proved: the hang needs the tractor mounted, and it needs
+     * NOTHING else.  With AutoTractorUse compiled out entirely (the symbol is
+     * gone from the ELF, `t-in`/`t-out` never appear in the log) the game still
+     * froze at f=5662, same signature as every previous build: all objects
+     * swept, then no `o-out`.
+     *
+     * That leaves the one thing that only happens when you mount:
+     * MaintainTractorPresence()'s riding branch, which calls
+     * RemoveFromCharacters() once, right after `rider.mount` gets set.
+     *
+     * RemoveFromCharacters() shifts the List's element array and decrements
+     * size -- and touches nothing else.  GameLocation.characters is a
+     * NetCollection<NPC>, which keeps a SEPARATE guid array next to that list.
+     * Shrinking one without the other leaves them one apart, and the comment
+     * above the v665 block already describes the rest word for word: the next
+     * bookkeeping pass indexes guids with a list index, removes the wrong
+     * entry, and the mismatch lands as an unhandled managed exception --
+     * "no erpt, console frozen", ten to forty seconds later.
+     *
+     * That is our shape exactly: mounted, zero tool code, frozen about a
+     * minute in, HOME still responsive, nothing in crash_reports.
+     *
+     *   no longer hangs -> the hand-rolled removal is the bug.  The real fix is
+     *                     to stop touching that list: leave the horse in it
+     *                     (vanilla keeps a ridden horse there too) or go through
+     *                     NetCollection<NPC>.Remove, which moves both arrays.
+     *   still hangs     -> the removal is innocent; put it back and go after
+     *                     the mount state itself.
+     *
+     * The dismount path's AppendToCharacters() has the mirror-image defect
+     * (grows elements, never guids) and is left ON for now -- one variable. */
+    static const bool kDiagKeepHorseInList = false;  /* v724: restored (NetCollection.Remove is correct now) */
+    /* v688: ON -- bisect of the tractor write paths.
+     *
+     * v687 pinned the hang to the vanilla Game1.update (o-in with no o-out),
+     * and the last tractor action was two frames earlier, which is the shape of
+     * "we corrupted something, vanilla tripped over it later".
+     *
+     * FixTractorSprite is the only one of the three paths that writes raw game
+     * memory: it pokes a source rect straight into the sprite object from the
+     * update hook.  AutoTractorUse and MaintainTractorPresence go through the
+     * game's own methods.  So it goes off first -- one variable, and the
+     * tractor still tills, so the repro still happens if this is innocent.
+     *
+     *   still hangs  -> FixTractorSprite is innocent; next suspect is
+     *                   AutoTractorUse (tile writes) or the debris it spawns.
+     *   stops hanging -> the sprite poke is the bug. */
+    static const bool kDiagNoFix  = false;   /* v724: restore FixTractorSprite */
 
     void HookDrawPortrait(void* who, int index, float x, float y) {
         HIT_NO_WORLD(portrait);
@@ -3189,6 +3995,22 @@ namespace {
         sOk[slot] = ok ? 1u : 0u;
         return ok;
     }
+
+    /* v710: NO TEXT PATCH.
+     *
+     * v709 nop'ed 0x14D7A68 to force the warp loop's index to advance, and the
+     * game died on the Nintendo screen -- the game's .text is mapped RX for this
+     * process, so the write is a data abort at load time.  (s0area.cpp records
+     * the same wall from the other side: retail refuses svcCreateCodeMemory /
+     * svcMapProcessCodeMemory without a patched kernel, so there is no way to
+     * make that page writable.)
+     *
+     * The freeze is therefore handled from the hook we already own: while the
+     * local player is mounted, isCollidingWithWarp returns "no collision" and
+     * the loop never runs.  Side effect, stated plainly: a mounted player will
+     * not trigger a warp by riding onto it.
+     *
+     * Farmer.netMount = +0x740 (NetRef<Horse>), value at +0x68. */
 
     /* Plausible() insists on 8-byte alignment because it validates pointers
      * read out of managed fields.  Field scans that step by 4 (looking for the
@@ -6641,7 +7463,7 @@ namespace {
                  *   row11 = fileOk / bits 1..10 read back from the file copy
                  *
                  * Every row on reads `40 07FE` (capacity 64, all ten bits set).
-                 * Turning 打怪 (row 7) off gives `40 07BE`.  If row11's bits do
+                 * Turning 打??(row 7) off gives `40 07BE`.  If row11's bits do
                  * not match row10 after a restart, the save side lost them; if
                  * they match but a box came back ticked, the element did not get
                  * its +0x51 written at creation. */
@@ -6703,9 +7525,7 @@ namespace {
                      * Both look like A5ssssii: ssss = step, iiii = sprite. */
                     rows[16] = s_tracePrev;
                     rows[17] = s_trace;
-                    rows[18] = ((static_cast<unsigned>(sdlog::Channel()) & 0xFu) << 8) |
-                        ((sdlog::IsOpen() ? 1u : 0u) << 4) |
-                        (s_logTry & 0xFu);
+                    rows[18] = 0;  /* v777: logging system removed */
                 }
                 /* v359: wire tiles found, whether the Flooring EEType is known,
                  * and whether this pass was a rebuild (i.e. it did lookups). */
@@ -6826,7 +7646,7 @@ namespace {
              * Names, in priority order:
              *   Character+0xC0  _displayName   bare managed string (no +0x68)
              *   Character+0xA8  name           NetString, payload at +0x68
-             * The first is the localised name ("罗宾"), the second the internal
+             * The first is the localised name ("罗?"), the second the internal
              * key ("Robin").  An unreadable or empty name is never a match.
              *
              * Layout: map frame top-left + (24,24), 34px apart, at most 8
@@ -10479,16 +11299,12 @@ namespace {
                         if (NameToAscii(nm, sn, static_cast<int>(sizeof(sn))) &&
                             NameToAscii(locName, ln, static_cast<int>(sizeof(ln)))) {
                             const char* snb = sn;
+                            (void)snb;
                             for (const char* p = sn; *p != '\0'; p++) {
                                 if (*p == '/') {
                                     snb = p + 1;
                                 }
                             }
-                            Logging.Log(EXL_LOG_PREFIX
-                                        "r%d %s @ %s tile %d,%d -> %d,%d",
-                                        static_cast<int>(s_round + 1u), snb, ln,
-                                        tx, ty,
-                                        static_cast<int>(mx), static_cast<int>(my));
                         }
                     }
 
@@ -10887,9 +11703,6 @@ namespace {
         /* One snapshot per 120 frames; count it after the full pass. */
         if ((s_frame % 120u) == 0u && s_round < 30u) {
             s_round++;
-            Logging.Log(EXL_LOG_PREFIX "round %d done at frame %d",
-                        static_cast<int>(s_round),
-                        static_cast<int>(s_frame));
         }
 
         /* Stage 3 witness: a single square at a fixed map position, drawn only
@@ -11502,11 +12315,11 @@ namespace {
      * not tell anyone whether it means "keep half" or "sell half".  The row
      * reads, in exactly 10 cells:
      *
-     *     自动售卖箱 不卖         0 %   -- nothing is sold
-     *     自动售卖箱 卖25%        25 %  -- a quarter of what arrives is sold
-     *     自动售卖箱 卖50%        50 %
-     *     自动售卖箱 卖75%        75 %
-     *     自动售卖箱 全卖         100 % -- everything that arrives is sold
+     *     臊?唍???不卖         0 %   -- nothing is sold
+     *     臊?唍?????5%        25 %  -- a quarter of what arrives is sold
+     *     臊?唍?????0%        50 %
+     *     臊?唍?????5%        75 %
+     *     臊?唍???全卖         100 % -- everything that arrives is sold
      *
      * The length is fixed at 10 because MakeFreshString rebuilds a string by
      * padding its SOURCE to `len` and then taking a substring of that length.
@@ -11524,20 +12337,20 @@ namespace {
         out[5] = u' ';
         const unsigned v = pct > 100u ? 100u : pct;
         if (v == 0u) {
-            out[6] = u'\u4E0D';                      /* 不 */
-            out[7] = u'\u5356';                      /* 卖 */
+            out[6] = u'\u4E0D';                      /* ??*/
+            out[7] = u'\u5356';                      /* ??*/
             out[8] = u' ';
             out[9] = u' ';
             return;
         }
         if (v >= 100u) {
-            out[6] = u'\u5168';                      /* 全 */
-            out[7] = u'\u5356';                      /* 卖 */
+            out[6] = u'\u5168';                      /* ??*/
+            out[7] = u'\u5356';                      /* ??*/
             out[8] = u' ';
             out[9] = u' ';
             return;
         }
-        out[6] = u'\u5356';                          /* 卖 */
+        out[6] = u'\u5356';                          /* ??*/
         out[9] = u'%';
         if (v >= 10u) {
             out[7] = static_cast<char16_t>(u'0' + (v / 10u));
@@ -11570,6 +12383,120 @@ namespace {
         *reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(el) + 0x20) = lbl;
     }
 
+    /* v774: the walk-speed row is a button like the sell-box one.  Its label
+     * has to be exactly 10 cells: four name cells, a space, "1x"/"2x"/"4x"/"8x"
+     * and three pads.  MakeFreshString borrows the 4-cell map label as the
+     * source, so it never rebuilds into itself. */
+    void BuildSpeedText(char16_t* out, unsigned step) {
+        static const char16_t kName[4] = {
+            u'\u8D70', u'\u8DEF', u'\u52A0', u'\u901F'};   /* 走路加速 */
+        static const char16_t kDigit[4] = {u'1', u'2', u'4', u'8'};
+        for (int i = 0; i < 4; ++i) {
+            out[i] = kName[i];
+        }
+        out[4] = u' ';
+        const unsigned s = step > 3u ? 3u : step;
+        out[5] = kDigit[s];
+        out[6] = u'x';
+        out[7] = u' ';
+        out[8] = u' ';
+        out[9] = u' ';
+    }
+
+    void RenderSpeedLabel(void* el) {
+        void* srcEl = g_ourElems[kRowMap];
+        if (el == nullptr || srcEl == nullptr || !Plausible(el) ||
+            !Plausible(srcEl) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(srcEl) + 0x20, 8u) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(el) + 0x20, 8u)) {
+            return;
+        }
+        void* srcLabel = *reinterpret_cast<void**>(
+            reinterpret_cast<unsigned char*>(srcEl) + 0x20);
+        char16_t text[10];
+        BuildSpeedText(text, s_speedIdx);
+        void* lbl = MakeFreshString(srcLabel, text, 10);
+        if (lbl == nullptr) {
+            return;
+        }
+        *reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(el) + 0x20) = lbl;
+    }
+
+    /* v775: the tractor rows, same 10-cell layout as the walk-speed row. */
+    void BuildTractorSpeedText(char16_t* out, unsigned step) {
+        static const char16_t kName[5] = {
+            u'\u62D6', u'\u62C9', u'\u673A', u'\u901F', u'\u5EA6'};
+        static const char16_t kDigit[4] = {u'1', u'2', u'4', u'8'};
+        for (int i = 0; i < 5; ++i) {
+            out[i] = kName[i];
+        }
+        out[5] = u' ';
+        const unsigned s = step > 3u ? 3u : step;
+        out[6] = kDigit[s];
+        out[7] = u'x';
+        out[8] = u' ';
+        out[9] = u' ';
+    }
+
+    void BuildTractorRangeText(char16_t* out, unsigned step) {
+        static const char16_t kName[5] = {
+            u'\u62D6', u'\u62C9', u'\u673A', u'\u8303', u'\u56F4'};
+        for (int i = 0; i < 5; ++i) {
+            out[i] = kName[i];
+        }
+        out[5] = u' ';
+        if (step == 0u) {
+            out[6] = u'1'; out[7] = u'x'; out[8] = u'1';
+        }
+        else if (step == 2u) {
+            out[6] = u'5'; out[7] = u'x'; out[8] = u'5';
+        }
+        else if (step == 3u) {
+            /* v780: hidden step -- grid off, work range unchanged (3x3). */
+            out[6] = u'\u5173'; out[7] = u' '; out[8] = u' ';   /* 关 */
+        }
+        else {
+            out[6] = u'3'; out[7] = u'x'; out[8] = u'3';
+        }
+        out[9] = u' ';
+    }
+
+    void RenderTractorSpeedLabel(void* el) {
+        void* srcEl = g_ourElems[kRowMap];
+        if (el == nullptr || srcEl == nullptr || !Plausible(el) ||
+            !Plausible(srcEl) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(srcEl) + 0x20, 8u) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(el) + 0x20, 8u)) {
+            return;
+        }
+        void* srcLabel = *reinterpret_cast<void**>(
+            reinterpret_cast<unsigned char*>(srcEl) + 0x20);
+        char16_t text[10];
+        BuildTractorSpeedText(text, s_tractorSpeedIdx);
+        void* lbl = MakeFreshString(srcLabel, text, 10);
+        if (lbl != nullptr) {
+            *reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(el) + 0x20) = lbl;
+        }
+    }
+
+    void RenderTractorRangeLabel(void* el) {
+        void* srcEl = g_ourElems[kRowMap];
+        if (el == nullptr || srcEl == nullptr || !Plausible(el) ||
+            !Plausible(srcEl) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(srcEl) + 0x20, 8u) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(el) + 0x20, 8u)) {
+            return;
+        }
+        void* srcLabel = *reinterpret_cast<void**>(
+            reinterpret_cast<unsigned char*>(srcEl) + 0x20);
+        char16_t text[10];
+        BuildTractorRangeText(text, s_tractorRangeIdx);
+        void* lbl = MakeFreshString(srcLabel, text, 10);
+        if (lbl != nullptr) {
+            *reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(el) + 0x20) = lbl;
+        }
+    }
+
     /* v232: which tab's icon we want, and how our own name is built.
      *
      * v231 borrowed the tab NAME itself (a copy with the same content) so the
@@ -11594,8 +12521,8 @@ namespace {
          * 16px per cell at y=368 (verified by cutting the strip out of the PC
          * Cursors.png):
          *
-         *   x=0   背包(0)      x=32  心/社交(2)   x=64  锤子/制作(4)   x=96  头盔(6)
-         *   x=16  空白          x=48  地图(3)      x=80  罐子(5)       x=112 禁止(7)
+         *   x=0   背包(0)      x=32  ??社交(2)   x=64  锤子/制作(4)   x=96  头盔(6)
+         *   x=16  空白          x=48  地图(3)      x=80  罐子(5)       x=112 禁?(7)
          *
          * The game has no gear at all, so the hammer is the closest thing to a
          * settings/tools icon -- it is the crafting tab's (index 4).  Prefer it,
@@ -12072,26 +12999,30 @@ namespace {
                      * children is what makes them read as indented -- the game
                      * draws the label verbatim and has no notion of nesting. */
                     static const char16_t* const kRowText[kRowCount] = {
-                        u"\u52A8\u753B\u52A0\u901F2\u500D",      /* 动画加速2倍 */
+                        u"\u52A8\u753B\u52A0\u901F2\u500D",      /* 动画加????*/
                         u"\u5730\u56FE\u589E\u5F3A",              /* 地图增强    */
-                        u"\u542F\u7528\u62D6\u62C9\u673A",        /* 启用拖拉机  */
-                        u"\u3000\u9504\u5730",                    /* 　锄地      */
-                        u"\u3000\u6D47\u6C34",                    /* 　浇水      */
-                        u"\u3000\u65A7\u5934",                    /* 　斧头      */
-                        u"\u3000\u9550\u5B50",                    /* 　镐子      */
-                        u"\u3000\u5272\u8349",                    /* 　割草      */
-                        u"\u3000\u6253\u602A",                    /* 　打怪      */
-                        u"\u3000\u6324\u5976\u526A\u6BDB",        /* 　挤奶剪毛  */
-                        u"\u3000\u64AD\u79CD\u65BD\u80A5",        /* 　播种施肥  */
-                        u"\u542F\u7528\u81EA\u52A8\u5316",        /* 启用自动化  */
-                        u"\u5DE6\u4E0A\u89D2\u4FE1\u606F",        /* 左上角信息  */
+                        u"\u542F\u7528\u62D6\u62C9\u673A",        /* 吔?拖拉?? */
+                        u"\u3000\u9504\u5730",                    /* ?锄地      */
+                        u"\u3000\u6D47\u6C34",                    /* ?浇水      */
+                        u"\u3000\u65A7\u5934",                    /* ?斧头      */
+                        u"\u3000\u9550\u5B50",                    /* ?镐子      */
+                        u"\u3000\u5272\u8349",                    /* ?割草      */
+                        u"\u3000\u6253\u602A",                    /* ?打??     */
+                        u"\u3000\u6324\u5976\u526A\u6BDB",        /* ?挤奶副?  */
+                        u"\u3000\u64AD\u79CD\u65BD\u80A5",        /* ??施肥  */
+                        u"\u542F\u7528\u81EA\u52A8\u5316",        /* 吔?臊??? */
+                        u"\u5DE6\u4E0A\u89D2\u4FE1\u606F",        /* 左上角信?? */
                         u"\u793C\u7269\u53E3\u5473\u63D0\u793A",        /* 礼物口味提示 */
                         u"\u4F5C\u7269/\u673A\u5668\u63D0\u793A",      /* 作物/机器提示 */
-                        u"\u732E\u796D\u7269\u54C1\u63D0\u793A",      /* 献祭物品提示 (v656) */
-                        u"\u81EA\u52A8\u552E\u5356\u7BB1 \u4E0D\u5356  ",  /* 自动售卖箱 不卖 */
+                        u"\u732E\u796D\u7269\u54C1\u63D0\u793A",      /* 猥?物品提示 (v656) */
+                        u"\u81EA\u52A8\u552E\u5356\u7BB1 \u4E0D\u5356  ",  /* 臊?唍???不卖 */
+                        u"\u8D70\u8DEF\u52A0\u901F 1x   ",  /* v774: speed button */
+                        u"\u81EA\u52A8\u9493\u9C7C",          /* v783: auto fishing (was \u94DD 铝) */
+                        u"\u62D6\u62C9\u673A\u901F\u5EA6 1x   ",  /* v775: tractor speed */
+                        u"\u62D6\u62C9\u673A\u8303\u56F4 3x3 ",  /* v775: tractor range */
                     };
                     static const int kRowLen[kRowCount] =
-                        {6, 4, 5, 3, 3, 3, 3, 3, 3, 5, 5, 5, 5, 6, 7, 6, 10};
+                        {6, 4, 5, 3, 3, 3, 3, 3, 3, 5, 5, 5, 5, 6, 7, 6, 10, 10, 4, 10, 10};
                     /* Row 0 keeps the game's own `which` (35 -> +0x24), so the
                      * animation flag keeps working exactly as it always has.
                      * Every other row gets the sentinel: the click writes
@@ -12099,6 +13030,7 @@ namespace {
                      * TryPerformSave puts it in the file. */
                     static const int kRowWhich[kRowCount] = {
                         35, kOptIndex2, kOptIndex2, kOptIndex2, kOptIndex2,
+                        kOptIndex2, kOptIndex2, kOptIndex2, kOptIndex2,
                         kOptIndex2, kOptIndex2, kOptIndex2, kOptIndex2,
                         kOptIndex2, kOptIndex2, kOptIndex2, kOptIndex2,
                         kOptIndex2, kOptIndex2, kOptIndex2, kOptIndex2,
@@ -12112,7 +13044,8 @@ namespace {
                                           (s_discHud == 0 ? kMaskHudOffBit : 0u) |
                                           (s_discGift == 0 ? kMaskGiftOffBit : 0u) |
                                           (s_discCrop == 0 ? kMaskCropOffBit : 0u) |
-                                          (s_discAnim == 0 ? kMaskAnimOffBit : 0u);
+                                          (s_discAnim == 0 ? kMaskAnimOffBit : 0u) |
+                                          TractorPrefBits();
                             g_tractorOn = g_rowOn[kRowMaster];
                             g_mapOn = g_rowOn[kRowMap];
                             /* v469: row 0 is not in s_fileMask (it is an
@@ -12127,6 +13060,13 @@ namespace {
                             /* v656: the bundle row does not ride the mask
                              * bits; it comes from disconnectDay bit 28. */
                             g_rowOn[kRowBundle] = s_discBundle;
+                            /* v774/v775: these four rows ride byte 3 of
+                             * disconnectDay (or the prefs upper half), not
+                             * the 16-bit row mask. */
+                            g_rowOn[kRowSpeed] = 1u;
+                            g_rowOn[kRowFish] = s_fishOn;
+                            g_rowOn[kRowTractorSpeed] = 1u;
+                            g_rowOn[kRowTractorRange] = 1u;
                         }
                         s_rowsApplied = 1;
                     }
@@ -12157,6 +13097,21 @@ namespace {
                         int rowLen = kRowLen[i];
                         if (i == kRowKeep) {
                             BuildKeepText(keepText, s_keepPct);
+                            rowText = keepText;
+                            rowLen = 10;
+                        }
+                        else if (i == kRowSpeed) {
+                            BuildSpeedText(keepText, s_speedIdx);
+                            rowText = keepText;
+                            rowLen = 10;
+                        }
+                        else if (i == kRowTractorSpeed) {
+                            BuildTractorSpeedText(keepText, s_tractorSpeedIdx);
+                            rowText = keepText;
+                            rowLen = 10;
+                        }
+                        else if (i == kRowTractorRange) {
+                            BuildTractorRangeText(keepText, s_tractorRangeIdx);
                             rowText = keepText;
                             rowLen = 10;
                         }
@@ -12289,7 +13244,7 @@ namespace {
                 return;
             }
             if (s_modElemLabel == nullptr) {
-                /* 动画加速2倍 */
+                /* 动画加????*/
                 static const char16_t kLabel[] =
                     u"\u52A8\u753B\u52A0\u901F2\u500D";
                 s_modElemLabel = MakeFreshString(srcName, kLabel, 6);
@@ -12533,6 +13488,12 @@ namespace {
          * placed right after the automation switch so it sits next to the
          * feature it belongs to. */
         order[n++] = kRowKeep;
+        /* v774/v775: the same "missing here = dropped" trap for every row
+         * appended after the sell-box button. */
+        order[n++] = kRowSpeed;
+        order[n++] = kRowFish;
+        order[n++] = kRowTractorSpeed;
+        order[n++] = kRowTractorRange;
         return n;
     }
 
@@ -12844,9 +13805,93 @@ namespace {
         }
     }
 
+    /* ================= v755: 48 slots in EVERY inventory UI ==============
+     *
+     * Chests, shops, the fridge and the shipping bin all derive from
+     * MenuWithInventory, whose update (0x72221FC) runs while such a menu is up.
+     * The world update stands down behind menus, so this is the only place the
+     * backpack can be padded back to 48 for those screens.  Done before the
+     * original update, so the slot-acceptance test already sees MaxItems=48. */
+    /* ============ v757: pad at the grid's constructor ===================
+     *
+     * InventoryMenu..ctor (0x720A260) is where EVERY player grid is built, and
+     * its prologue is `ldr x8,[x1]` -- the arguments travel in a struct that x1
+     * points at.  That makes a two-argument hook safe: we never look at or
+     * rebuild the parameters, we just forward them.
+     *
+     * Padding here (rather than from a menu's update) means the grid is sized
+     * with MaxItems=48, and a shop deriving from MenuWithInventory runs its base
+     * ctor (this one) BEFORE it builds its stock list -- which is why the third
+     * backpack upgrade kept appearing: the stock was built while MaxItems was
+     * still 36. */
+    static void (*s_origInvMenuCtor)(void*, void*) = nullptr;
+
+    void HookInvMenuCtor(void* self, void* params) {
+        HIT_NO_WORLD(invmenuctr);
+        NoteBackpackOpen();
+        if (s_origInvMenuCtor != nullptr) {
+            s_origInvMenuCtor(self, params);
+        }
+    }
+
+    static void (*s_origMenuInvUpdate)(void*, void*) = nullptr;
+
+    void HookMenuInvUpdate(void* self, void* time) {
+        HIT_NO_WORLD(menuinvupdate);
+        NoteBackpackOpen();
+        if (s_origMenuInvUpdate != nullptr) {
+            s_origMenuInvUpdate(self, time);
+        }
+    }
+
+    /* v756: the remaining menus that draw the player's grid but do not go
+     * through MenuWithInventory.update. */
+    static void (*s_origJunimoNoteUpdate)(void*, void*) = nullptr;
+    static void (*s_origForgeUpdate)(void*, void*) = nullptr;
+    static void (*s_origGeodeUpdate)(void*, void*) = nullptr;
+    static void (*s_origTailorUpdate)(void*, void*) = nullptr;
+
+    void HookJunimoNoteUpdate(void* self, void* time) {
+        HIT_NO_WORLD(junimonote);
+        NoteBackpackOpen();
+        if (s_origJunimoNoteUpdate != nullptr) {
+            s_origJunimoNoteUpdate(self, time);
+        }
+    }
+
+    void HookForgeUpdate(void* self, void* time) {
+        HIT_NO_WORLD(forgemenu);
+        NoteBackpackOpen();
+        if (s_origForgeUpdate != nullptr) {
+            s_origForgeUpdate(self, time);
+        }
+    }
+
+    void HookGeodeUpdate(void* self, void* time) {
+        HIT_NO_WORLD(geodemenu);
+        NoteBackpackOpen();
+        if (s_origGeodeUpdate != nullptr) {
+            s_origGeodeUpdate(self, time);
+        }
+    }
+
+    void HookTailorUpdate(void* self, void* time) {
+        HIT_NO_WORLD(tailormenu);
+        NoteBackpackOpen();
+        if (s_origTailorUpdate != nullptr) {
+            s_origTailorUpdate(self, time);
+        }
+    }
+
     void HookGameMenuUpdate(void* self, void* time) {
 
         HIT_NO_WORLD(gamemenuupdate);
+        /* v742: remember the GameMenu method table -- BackpackMenuOpen() uses it
+         * to tell "the player's backpack" apart from every other screen. */
+        NoteGameMenuType(self);
+        /* v756: EVERY GameMenu tab may show the player grid (inventory,
+         * crafting, social...), so pad for all of them, not just tab 0. */
+        NoteBackpackOpen();
         /* v318 diagnostics: one cheap read per menu frame. */
         g_dbgPages = -1;
         g_dbgPageIdx = -2;
@@ -13365,6 +14410,35 @@ namespace {
          * `yPositionOnScreen` negative at 100% UI scale. */
         ok = PatchWord(0x17EFE00u, 0x51030103u, 0x51020103u) && ok;
 
+        /* ---- 5b. Island Field Office (姜岛办公室) ---------------------- */
+        /* FieldOfficeMenu (0x178B830) is the one MenuWithInventory subclass that
+         * does NOT take the narrow panel above.  Its draw calls
+         *
+         *     MenuWithInventory.draw(this, b, 1, 0, 0, 80, 80)   @0x178D21C
+         *
+         * with the second argument non-zero, and that branch (`tbz w25,#0` at
+         * 0x17EFC60) paints the FULL menu rect instead:
+         *
+         *     Game1.drawDialogueBox(x, y, width, height)   @0x17EFC8C
+         *
+         * So the 0x17EFE00 patch is dead code on this screen: the box is the
+         * base ctor's `600 + 2*border` rect, its own border eats ~72px at the
+         * bottom, and the player grid ends only ~36px above the rect -- so the
+         * fourth row lands on the border and reads as "outside the box".
+         *
+         *   v790 tried `mov w4,#0x10 -> movn w4,#0x2f` at 0x178B914, reading
+         *   that argument as a VERTICAL offset.  It is the HORIZONTAL one:
+         *   MenuWithInventory..ctor keeps it in w20 and hands it to
+         *   InventoryMenu..ctor through `add w8, w20, w8, asr #1; add w1, w8`,
+         *   which is the X argument.  The Y one is w5 (132, `mov w5,#0x84` at
+         *   0x178B900).  That patch slid the whole grid one column to the left,
+         *   off the box's left border (12-10 screenshot) -- reverted in v791.
+         *
+         * The real fix has to grow the box DOWNWARD, and its height comes from
+         * MenuWithInventory..ctor, which every shop and chest also uses.  So it
+         * is done in a ctor hook for this menu only: see HookFieldOfficeCtor. */
+        (void)0;
+
         s_bagPatched = ok;
         LOGF("bag: patches applied=%d", ok ? 1 : 0);
     }
@@ -13463,12 +14537,581 @@ namespace {
         LOGF("bag: grew inventory %d -> %d", cur, kBigMaxItems);
     }
 
+    /* ================= v740 PROBE: what IS Farmer.items? ================
+     *
+     * The 48-slot design needs the player's inventory list to hold 48 entries
+     * while the backpack is open and exactly 36 at every save, so the field
+     * has to be shrunk at runtime.  Farmer+0x1E0 is the object the game's own
+     * grow routine pads, but nothing in this file has ever touched it.
+     *
+     * v723 is the reason this is a probe and not a patch: hand-shrinking a
+     * NetCollection desynced its parallel arrays and froze the console with no
+     * crash report.  A NetList<Item> may have the same trap, so this build only
+     * READS: the object header, its field words, and one level of the pointers
+     * that look like the inner List.  Nothing is written anywhere.
+     *
+     * Expected reading (plain List<T>): +0x10 array object, +0x18 size,
+     * +0x20 array length word.  (NetCollection<NPC>) instead carries
+     * guids/elements at +0x50/+0x60 -- that difference is what this tells us. */
+    void ProbeItemsList() {
+        static void* s_probePl = nullptr;
+        static int s_probeAt = 0;
+        void* pl = reinterpret_cast<void* (*)(void*)>(g_base + kGetPlayerOff)(nullptr);
+        if (pl == nullptr || !Plausible(pl) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(pl) + kFarmerItemsOff, 8u)) {
+            return;
+        }
+        if (pl == s_probePl && s_probeAt >= 2) {
+            return;
+        }
+        s_probePl = pl;
+        ++s_probeAt;
+
+        void* inv = *reinterpret_cast<void**>(
+            reinterpret_cast<unsigned char*>(pl) + kFarmerItemsOff);
+        int maxItems = -1;
+        (void)maxItems;
+        void* ref = *reinterpret_cast<void**>(
+            reinterpret_cast<unsigned char*>(pl) + kMaxItemsOff);
+        if (ref != nullptr && Plausible(ref) &&
+            RangeReadable(reinterpret_cast<unsigned char*>(ref) + 0x6Cu, 4u)) {
+            maxItems = *reinterpret_cast<int*>(
+                reinterpret_cast<unsigned char*>(ref) + 0x68);
+        }
+        LOGF("bagprobe: pl=%p inv=%p maxItems=%d", pl, inv, maxItems);
+        if (inv == nullptr || !Plausible(inv) ||
+            !RangeReadable(inv, 0x80u)) {
+            return;
+        }
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(inv);
+        for (int i = 0; i < 15; ++i) {
+            const unsigned long long w =
+                *reinterpret_cast<const unsigned long long*>(p + i * 8);
+            void* q = reinterpret_cast<void*>(static_cast<uintptr_t>(w));
+            const bool isPtr = (w >> 48) == 0 && w != 0 && Plausible(q);
+            (void)isPtr;
+            LOGF("bagprobe: inv+%02X=%016llx%s", i * 8, w,
+                 isPtr ? " PTR" : "");
+        }
+        for (int i = 0; i < 15; ++i) {
+            const unsigned long long w =
+                *reinterpret_cast<const unsigned long long*>(p + i * 8);
+            void* q = reinterpret_cast<void*>(static_cast<uintptr_t>(w));
+            if (q == nullptr || !Plausible(q) || !RangeReadable(q, 0x40u)) {
+                continue;
+            }
+            const unsigned char* r = reinterpret_cast<const unsigned char*>(q);
+            (void)r;
+            LOGF("bagprobe: [%02X]->%p +10=%llx +18=%llx +20=%llx", i * 8, q,
+                 *reinterpret_cast<const unsigned long long*>(r + 0x10),
+                 *reinterpret_cast<const unsigned long long*>(r + 0x18),
+                 *reinterpret_cast<const unsigned long long*>(r + 0x20));
+        }
+    }
+
+    /* ============ v742: 48 slots while open, 36 in the save =============
+     *
+     * The two requirements are only compatible if the SAVE never holds a
+     * 48-entry inventory: vanilla draws a fixed 36-slot layout, and a 48-entry
+     * list under it is exactly "the fourth row is invisible and the ring slot
+     * cannot be reached" that the player hit after removing the mod.
+     *
+     *   1. backpack OPENS  -> pad the inventory to 48, maxItems=48, pull the 12
+     *                         stashed items back into slots 36..47;
+     *   2. backpack CLOSES -> push slots 36..47 into a team global inventory
+     *                         ("the drawer"), then GetRange(0,36) +
+     *                         OverwriteWith and maxItems=36.
+     *
+     * Every save happens with the backpack shut, so the file on disk is always
+     * vanilla-shaped; the drawer items live in <globalInventories>, which
+     * vanilla loads but never shows.
+     *
+     * Nothing touches the NetList internals: GetRange/OverwriteWith are the
+     * game's own calls (Farmer.setInventory uses the same pair) and the drawer
+     * is a real Inventory the game serialises. */
+
+    static void* s_bagGmType = nullptr;   /* GameMenu method table, seen in its hook */
+    static void* s_bagDrawer = nullptr;   /* the Inventory that holds the 4th row */
+    static int   s_bagOpenState = -1;     /* -1 unknown, 0 closed, 1 open */
+
+    void NoteGameMenuType(void* self) {
+        if (self != nullptr && s_bagGmType == nullptr && RangeReadable(self, 8u)) {
+            s_bagGmType = *reinterpret_cast<void**>(self);
+        }
+    }
+
+    bool BackpackMenuOpen() {
+        if (s_bagGmType == nullptr) {
+            return false;
+        }
+        void* menu = *reinterpret_cast<void**>(g_base + 0xC95C140u);
+        if (menu == nullptr || !Plausible(menu)) {
+            return false;
+        }
+        if (*reinterpret_cast<void**>(menu) != s_bagGmType) {
+            return false;               /* not the GameMenu: another screen */
+        }
+        if (!RangeReadable(reinterpret_cast<unsigned char*>(menu) + kGmCurrentTabOff,
+                           4u)) {
+            return false;
+        }
+        return *reinterpret_cast<int*>(
+                   reinterpret_cast<unsigned char*>(menu) + kGmCurrentTabOff) == 0;
+    }
+
+    void* PlayerInventory() {
+        void* pl = reinterpret_cast<void* (*)(void*)>(g_base + kGetPlayerOff)(nullptr);
+        if (pl == nullptr || !Plausible(pl) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(pl) + kFarmerItemsOff, 8u)) {
+            return nullptr;
+        }
+        void* ref = *reinterpret_cast<void**>(
+            reinterpret_cast<unsigned char*>(pl) + kFarmerItemsOff);
+        if (ref == nullptr || !Plausible(ref) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(ref) + 0x70u, 8u)) {
+            return nullptr;
+        }
+        void* inv = *reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(ref) + 0x68u);
+        return (inv != nullptr && Plausible(inv)) ? inv : nullptr;
+    }
+
+    int* PlayerMaxSlot() {
+        void* pl = reinterpret_cast<void* (*)(void*)>(g_base + kGetPlayerOff)(nullptr);
+        if (pl == nullptr || !Plausible(pl) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(pl) + kMaxItemsOff, 8u)) {
+            return nullptr;
+        }
+        void* maxRef = *reinterpret_cast<void**>(
+            reinterpret_cast<unsigned char*>(pl) + kMaxItemsOff);
+        if (maxRef == nullptr || !Plausible(maxRef) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(maxRef) + 0x6Cu, 4u)) {
+            return nullptr;
+        }
+        return reinterpret_cast<int*>(reinterpret_cast<unsigned char*>(maxRef) + 0x68u);
+    }
+
+    bool SetPlayerMaxItems(int n) {
+        void* pl = reinterpret_cast<void* (*)(void*)>(g_base + kGetPlayerOff)(nullptr);
+        if (pl == nullptr || !Plausible(pl)) {
+            return false;
+        }
+        auto setter = reinterpret_cast<void (*)(void*, int)>(
+            g_base + kFarmerSetMaxItemsOff);
+        setter(pl, n);
+        return true;
+    }
+
+    void* PlayerKeyString() {
+        void* pl = reinterpret_cast<void* (*)(void*)>(g_base + kGetPlayerOff)(nullptr);
+        if (pl == nullptr || !Plausible(pl)) {
+            return nullptr;
+        }
+        /* v749: stop guessing NetString layouts.  Character.get_Name
+         * (0x702891C) is the game's own property getter and hands back the
+         * managed name string.  get_displayName is the fallback. */
+        auto getName = reinterpret_cast<void* (*)(void*)>(g_base + 0x702891Cu);
+        void* s = getName(pl);
+        if (s == nullptr || !Plausible(s) || ManagedStrLen(s) < 1 ||
+            ManagedStrLen(s) > 64) {
+            auto getDisplay = reinterpret_cast<void* (*)(void*)>(g_base + 0x7028144u);
+            s = getDisplay(pl);
+        }
+        if (s == nullptr || !Plausible(s) || ManagedStrLen(s) < 1 ||
+            ManagedStrLen(s) > 64) {
+            s = nullptr;
+        }
+        return s;
+    }
+
+    void* TeamDrawer() {
+        if (s_bagDrawer != nullptr && Plausible(s_bagDrawer)) {
+            return s_bagDrawer;
+        }
+        void* pl = reinterpret_cast<void* (*)(void*)>(g_base + kGetPlayerOff)(nullptr);
+        if (pl == nullptr || !Plausible(pl)) {
+            return nullptr;
+        }
+        void* team = reinterpret_cast<void* (*)(void*)>(g_base + kFarmerGetTeamOff)(pl);
+        if (team == nullptr || !Plausible(team)) {
+            return nullptr;
+        }
+        void* key = PlayerKeyString();
+        if (key == nullptr) {
+            int* ms = PlayerMaxSlot();
+            (void)ms;
+            LOGF("bag48: no key string (max=%d)", ms != nullptr ? *ms : -1);
+            return nullptr;
+        }
+        auto getOrCreate = reinterpret_cast<void* (*)(void*, void*)>(
+            g_base + kTeamGlobalInvOff);
+        /* v753 ABI fix: 0x70BFCC0 starts with `ldr x1,[x1]`, i.e. it takes the
+         * ADDRESS of a string slot, not the string object.  Passing the object
+         * made it dereference the MethodTable and the dictionary blew up. */
+        void* keySlot = key;
+        void* inv = getOrCreate(team, &keySlot);
+        if (inv == nullptr || !Plausible(inv)) {
+            LOGF("bag48: drawer lookup failed");
+            return nullptr;
+        }
+        s_bagDrawer = inv;
+        LOGF("bag48: drawer=%p keylen=%d", inv, ManagedStrLen(key));
+        return inv;
+    }
+
+    int DrawerSlots() {
+        /* v772: back to the proven version -- no dictionary probe anywhere. */
+        void* drawer = TeamDrawer();
+        if (drawer == nullptr) {
+            return 0;
+        }
+        auto count = reinterpret_cast<int (*)(void*)>(g_base + kInvCountOff);
+        return count(drawer);
+    }
+
+    bool SetInventoryCount(void* inv, int n);
+
+    bool Bag48Close() {
+        void* inv = PlayerInventory();
+        int* maxSlot = PlayerMaxSlot();
+        if (inv == nullptr || maxSlot == nullptr) {
+            /* v745: the player is not ready yet.  Returning false keeps the
+             * caller from latching its state -- v744 latched on the first frame,
+             * the close bailed out silently, and the save stayed at 48. */
+            return false;
+        }
+        const int curMaxEarly = *maxSlot;
+        if (curMaxEarly < kVanillaMaxItems) {
+            /* v750: during the load fade Game1.player is still a placeholder
+             * whose maxItems is 12 (the starting backpack).  Treating that as
+             * "not bought" latched the state and the real 48-slot player was
+             * never seen again.  Retry instead. */
+            return false;
+        }
+        auto count = reinterpret_cast<int (*)(void*)>(g_base + kInvCountOff);
+        auto getItem = reinterpret_cast<void* (*)(void*, int)>(g_base + kInvGetItemOff);
+        auto setItem = reinterpret_cast<void (*)(void*, int, void*)>(
+            g_base + kInvSetItemOff);
+        auto add = reinterpret_cast<void (*)(void*, void*)>(g_base + kInvAddOff);
+        const int before = count(inv);
+        int moved = 0;
+        int dropped = 0;
+        /* v772: back to the field-proven pair.  The dictionary probe is gone. */
+        void* drawer = TeamDrawer();
+        const int curMax = *maxSlot;
+        const bool bought = (curMax > kVanillaMaxItems) || (DrawerSlots() >= 12);
+        if (!bought) {
+            /* v749: only ever SHRINK.  Writing 36 when the player still has the
+             * starting 12-slot backpack would hand out 24 free slots. */
+            if (curMax > kVanillaMaxItems) {
+                SetPlayerMaxItems(kVanillaMaxItems);
+            }
+            LOGF("bag48: not bought (max=%d slots=%d)", curMax, DrawerSlots());
+            return true;
+        }
+        if (drawer != nullptr && before > kVanillaMaxItems) {
+            /* v758: fixed slot mapping -- drawer slot i <-> player slot 36+i,
+             * so a round trip through the drawer never reorders anything. */
+            int dcNow = count(drawer);
+            while (dcNow < 12 && dcNow < 64) {
+                add(drawer, nullptr);
+                dcNow = count(drawer);
+            }
+            for (int i = kVanillaMaxItems; i < before && i < kBigMaxItems; ++i) {
+                void* item = getItem(inv, i);
+                if (item == nullptr) {
+                    continue;
+                }
+                const int slot = i - kVanillaMaxItems;
+                if (slot >= count(drawer)) {
+                    ++dropped;
+                    continue;
+                }
+                setItem(drawer, slot, item);
+                ++moved;
+            }
+        }
+        else if (before > kVanillaMaxItems) {
+            dropped = before - kVanillaMaxItems;
+        }
+        if (before > kVanillaMaxItems) {
+            if (drawer == nullptr) {
+                /* No drawer means no safe place for the overflow: leave the
+                 * backpack at 48 rather than deleting the player's items, and
+                 * let the caller retry next frame. */
+                LOGF("bag48: close aborted, no drawer (count=%d)", before);
+                return false;
+            }
+        }
+        /* v744: do NOT shorten the container.  OverwriteWith takes an Inventory,
+         * and handing it GetRange's List<Item> is a type confusion -- that is
+         * what crashed v742.  Emptying slots 36..47 and writing maxItems=36 is
+         * enough: vanilla draws its fixed 36 slots and only indexes below
+         * MaxItems, so the 12 empty entries are never touched. */
+        for (int i = kVanillaMaxItems; i < before && i < kBigMaxItems; ++i) {
+            setItem(inv, i, nullptr);
+        }
+        const bool trimmed = SetInventoryCount(inv, kVanillaMaxItems);
+        (void)trimmed;
+        SetPlayerMaxItems(kVanillaMaxItems);
+        LOGF("bag48: close count=%d moved=%d dropped=%d trim=%d max=%d (readback %d)",
+             before, moved, dropped, trimmed ? 1 : 0, kVanillaMaxItems, *maxSlot);
+        return true;
+    }
+
+    void Bag48Open() {
+        void* inv = PlayerInventory();
+        int* maxSlot = PlayerMaxSlot();
+        if (inv == nullptr || maxSlot == nullptr) {
+            return;
+        }
+        auto count = reinterpret_cast<int (*)(void*)>(g_base + kInvCountOff);
+        auto getItem = reinterpret_cast<void* (*)(void*, int)>(g_base + kInvGetItemOff);
+        auto setItem = reinterpret_cast<void (*)(void*, int, void*)>(
+            g_base + kInvSetItemOff);
+        auto add = reinterpret_cast<void (*)(void*, void*)>(g_base + kInvAddOff);
+        /* v779: idempotence fixes for the open path.  v778 crashed at the
+         * getItem loop below: a freshly-bought 48-slot save has maxItems=48
+         * before the first sleep ever created a full 12-slot drawer, so the
+         * hardcoded 12 iterations indexed past Items.Count and the runtime
+         * aborted.  Three guards, all reached only AFTER `bought` is true:
+         *   (1) pad the drawer to 12 slots before reading it (add(nullptr)
+         *       is the field-proven v758 path, never a raw slot write);
+         *   (2) bound the pull by the drawer's ACTUAL count, never a literal;
+         *   (3) clear the source slot after each move, so a second open can
+         *       never duplicate items.
+         * Non-buyers never enter this function, so their drawer is never
+         * padded and the "bought" predicate is left untouched. */
+        void* drawer = TeamDrawer();
+        int n = count(inv);
+        while (n < kBigMaxItems && n < 64) {
+            add(inv, nullptr);
+            n = count(inv);
+        }
+        SetPlayerMaxItems(kBigMaxItems);
+        int pulled = 0;
+        if (drawer != nullptr) {
+            int dc = count(drawer);
+            while (dc < 12 && dc < 64) {
+                add(drawer, nullptr);
+                dc = count(drawer);
+            }
+            const int slots = dc < 12 ? dc : 12;
+            for (int k = 0; k < slots; ++k) {
+                void* item = getItem(drawer, k);
+                if (item == nullptr) {
+                    continue;
+                }
+                setItem(inv, kVanillaMaxItems + k, item);
+                setItem(drawer, k, nullptr);
+                ++pulled;
+            }
+        }
+        LOGF("bag48: open count=%d pulled=%d drawer=%d", count(inv), pulled,
+             drawer != nullptr ? count(drawer) : -1);
+    }
+
+    static int s_bagOpenLog = 0;
+
+    void NoteBackpackOpen() {
+        if (!kBiggerBackpack || s_bagOpenState == 1) {
+            return;
+        }
+        int* ms = PlayerMaxSlot();
+        const int maxItems = ms != nullptr ? *ms : -1;
+        /* v772: two signals, both already proven in the field: maxItems==48 (the
+         * session in which the upgrade was bought) or a drawer holding a full
+         * fourth row (12 slots), which is what survives a save.  The dictionary
+         * probe tried in v770/v771 is gone -- it ran on the loading screen and
+         * crashed the console. */
+        bool bought = (maxItems >= kBigMaxItems);
+        if (!bought) {
+            bought = (DrawerSlots() >= 12);
+        }
+        if (!bought) {
+            if (s_bagOpenLog != 1) {
+                s_bagOpenLog = 1;
+                LOGF("bag48: not-bought open max=%d drawer=%d", maxItems,
+                     DrawerSlots());
+            }
+            return;
+        }
+        s_bagOpenState = 1;
+        Bag48Open();
+        int* ms2 = PlayerMaxSlot();
+        (void)ms2;
+        LOGF("bag48: open max %d->%d drawer=%d", maxItems,
+             ms2 != nullptr ? *ms2 : -1, DrawerSlots());
+    }
+
+    /* v760: the 48-slot stash now happens ONCE A DAY, in Farmer.dayupdate,
+     * which runs before the day's save.  v758/v759 moved the fourth row out on
+     * every menu close and back on every open -- that is why items kept
+     * changing slots.  During the day the row now never moves. */
+    /* v769: SaveGame.Save (0x7354D9C) turned out not to be called at all -- the
+     * hook installed but never fired, and the save stayed 48/48.  What IS
+     * reliable is Farmer.isInBed (+0x658), which flips exactly when the player
+     * climbs into bed, before the day's save runs. */
+    static void (*s_origFarmerDayUpdate)(void*, void*) = nullptr;
+
+    void HookFarmerDayUpdate(void* self, void* dayRef) {
+        HIT_NO_WORLD(farmerdayupdate);
+        if (s_origFarmerDayUpdate != nullptr) {
+            s_origFarmerDayUpdate(self, dayRef);
+        }
+    }
+
+    bool PlayerSleeping() {
+        void* pl = reinterpret_cast<void* (*)(void*)>(g_base + kGetPlayerOff)(nullptr);
+        if (pl == nullptr || !Plausible(pl) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(pl) + kFarmerTimeWentToBedOff, 8u)) {
+            return false;
+        }
+        void* ref = *reinterpret_cast<void**>(
+            reinterpret_cast<unsigned char*>(pl) + kFarmerTimeWentToBedOff);
+        if (ref == nullptr || !Plausible(ref) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(ref) + 0x6Cu, 4u)) {
+            return false;
+        }
+        return *reinterpret_cast<int*>(
+                   reinterpret_cast<unsigned char*>(ref) + 0x68u) != 0;
+    }
+
+    /* v761: the vanilla toolbar swap rotates the WHOLE inventory by one row.
+     * With four rows that rotates the fourth row too, so items the player put
+     * in rows 1-3 end up in row 4 -- and the nightly stash then hides them.
+     * This hook lets the game do its rotation, then rebuilds the list so that
+     * only rows 1-3 rotate and row 4 stays exactly where it was. */
+    static void (*s_origShiftToolbar)(void*, int) = nullptr;
+
+    void HookShiftToolbar(void* self, int dir) {
+        HIT_NO_WORLD(shifttoolbar);
+        void* inv = PlayerInventory();
+        if (inv == nullptr || s_origShiftToolbar == nullptr) {
+            if (s_origShiftToolbar != nullptr) {
+                s_origShiftToolbar(self, dir);
+            }
+            return;
+        }
+        auto count = reinterpret_cast<int (*)(void*)>(g_base + kInvCountOff);
+        auto getItem = reinterpret_cast<void* (*)(void*, int)>(g_base + kInvGetItemOff);
+        auto setItem = reinterpret_cast<void (*)(void*, int, void*)>(
+            g_base + kInvSetItemOff);
+        const int n = count(inv);
+        if (n < kBigMaxItems) {
+            s_origShiftToolbar(self, dir);
+            return;
+        }
+        void* snap[kBigMaxItems];
+        for (int i = 0; i < kBigMaxItems; ++i) {
+            snap[i] = getItem(inv, i);
+        }
+        s_origShiftToolbar(self, dir);
+        /* Find where a known item went to learn the rotation step.  Slot 0 is
+         * often empty, so pick any non-null snapshot entry. */
+        int probe = -1;
+        for (int i = 0; i < kBigMaxItems; ++i) {
+            if (snap[i] != nullptr) {
+                probe = i;
+                break;
+            }
+        }
+        if (probe < 0) {
+            return;
+        }
+        int moved = -1;
+        for (int i = 0; i < kBigMaxItems; ++i) {
+            if (getItem(inv, i) == snap[probe]) {
+                moved = i;
+                break;
+            }
+        }
+        const int delta = moved - probe;      /* 12 = down, -12/36 = up */
+        if (moved < 0 || (delta != 12 && delta != -12 && delta != 24)) {
+            return;                     /* direction not recognised: leave it */
+        }
+        const int step = (delta == 12) ? 12 : 24;
+        for (int i = 0; i < kVanillaMaxItems; ++i) {
+            setItem(inv, i, snap[(i + step) % kVanillaMaxItems]);
+        }
+        for (int i = kVanillaMaxItems; i < kBigMaxItems; ++i) {
+            setItem(inv, i, snap[i]);   /* row 4 never moves */
+        }
+    }
+
+    /* v762: Inventory.Count is a plain NetInt: get_Count (0x15A7A00) is just
+     *     ldr x8,[x0,#0x10] ; the inner list
+     *     ldr x8,[x8,#0x50] ; its count NetInt
+     *     ldr w0,[x8,#0x68] ; the value
+     * Writing that value is enough for the UI, the navigation and the save
+     * serializer to see a 36-entry inventory -- no RemoveAt needed.  The
+     * backing array keeps its 48 slots, so the next open can Add back into it. */
+    bool SetInventoryCount(void* inv, int n) {
+        if (inv == nullptr || !Plausible(inv) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(inv) + 0x18u, 8u)) {
+            return false;
+        }
+        void* inner = *reinterpret_cast<void**>(
+            reinterpret_cast<unsigned char*>(inv) + 0x10u);
+        if (inner == nullptr || !Plausible(inner) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(inner) + 0x58u, 8u)) {
+            return false;
+        }
+        void* cnt = *reinterpret_cast<void**>(
+            reinterpret_cast<unsigned char*>(inner) + 0x50u);
+        if (cnt == nullptr || !Plausible(cnt) ||
+            !RangeReadable(reinterpret_cast<unsigned char*>(cnt) + 0x6Cu, 4u)) {
+            return false;
+        }
+        *reinterpret_cast<int*>(reinterpret_cast<unsigned char*>(cnt) + 0x68u) = n;
+        return true;
+    }
+
+    static void* s_bagLastLoc = nullptr;
+    static int   s_bagWasInBed = 0;
+
+    void Bag48Tick() {
+        if (!kBiggerBackpack) {
+            return;
+        }
+        (void)BackpackMenuOpen();       /* keeps the GameMenu type probe alive */
+
+        /* v772: the trigger is Farmer.timeWentToBed, not isInBed.  isInBed turns
+         * true as soon as the farmer stands on a bed tile -- before the "do you
+         * want to sleep?" question is answered -- so answering NO used to stash
+         * the fourth row into the drawer and write maxItems=36, leaving the
+         * player with a greyed-out empty row for good.  timeWentToBed is set by
+         * GameLocation.startSleep, i.e. only on the "yes" path, and reset in
+         * dayupdate. */
+        const bool inBed = PlayerSleeping();
+        if (inBed != (s_bagWasInBed != 0)) {
+            s_bagWasInBed = inBed ? 1 : 0;
+            if (inBed) {
+                Bag48Close();
+                s_bagOpenState = 0;
+            }
+            else if (s_bagOpenState == 0) {
+                NoteBackpackOpen();
+            }
+        }
+
+        /* v764: a warp must pull the fourth row back too -- waking up and riding
+         * straight to the desert never builds an inventory menu. */
+        void* loc = SafeCurrentLocation();
+        if (loc == nullptr || loc == s_bagLastLoc) {
+            return;
+        }
+        s_bagLastLoc = loc;
+        if (s_bagOpenState == 0) {
+            NoteBackpackOpen();
+        }
+    }
+
     /* ================= v328: the 48-slot tier buys on its own ==========
      *
      * v247 made the third upgrade buyable by raising the three "maxItems < 36"
      * gates to 48.  That reuses the SECOND tier wholesale, so the third
      * purchase inherited the second one's price (10000) and its wording
-     * ("背包升级：36格" / "购买（10,000金）").  Both are now their own.
+     * ("背包升级??6?? / "费???0,000金）").  Both are now their own.
      *
      * PRICE -- GameLocation.answerDialogueAction 0x15182D0
      *   The third tier has its own branch.  When maxItems == 36 and the answer
@@ -13489,7 +15132,7 @@ namespace {
      *   call MaybeGrowBackpack() uses.
      *
      *   KNOWN GAP: the vanilla branch also plays the hold-up animation and
-     *   posts a chat line ("豪华背包").  Those need a managed Item and a
+     *   posts a chat line ("豍?背包").  Those need a managed Item and a
      *   localised string to be built from native code, so this branch does not
      *   do them -- the purchase is silent apart from the money and the slots.
      *
@@ -13498,8 +15141,8 @@ namespace {
      *   runtime: they come out of Content/Strings/Locations.zh-CN.xnb.  Both
      *   are the same length as the 48-slot wording, so the text can be
      *   rewritten in place:
-     *       "背包升级：36格"     -> "定制背包：48格"      (all 8 units)
-     *       "购买（10,000金）"   -> "购买（20,000金）"    (char 3: '1' -> '2')
+     *       "背包升级??6??     -> "定制背包??8??      (all 8 units)
+     *       "费???0,000金）"   -> "费???0,000金）"    (char 3: '1' -> '2')
      *   The rewrite is driven by the CURRENT maxItems, so it is self-healing:
      *   36 items -> 48-slot wording, 24 items -> back to 36-slot wording.
      *   Tier one (maxItems == 12) uses different string keys and is never
@@ -13617,12 +15260,12 @@ namespace {
         return *reinterpret_cast<const char16_t*>(at);
     }
 
-    /* The question line: vanilla "背包升级：36格" for the 24-item tier, our own
-     * "定制背包：48格" for the 36-item one.
+    /* The question line: vanilla "背包升级??6?? for the 24-item tier, our own
+     * "定制背包??8?? for the 36-item one.
      *
      * Both are exactly 8 UTF-16 units, which is what makes this possible at
      * all -- the string object is rewritten in place, so its length can never
-     * change.  Matched by SHAPE (8 units, ending in 格, and either the vanilla
+     * change.  Matched by SHAPE (8 units, ending in ?? and either the vanilla
      * "背包" head with two digits at 5/6 or our own "定制背包" head), so an
      * unrelated 8-character string cannot be hit. */
     void BagFixQuestionText(void* s, bool tier3) {
@@ -13638,7 +15281,7 @@ namespace {
         if (!vanillaShape && !customShape) {
             return;
         }
-        /* 定 制 背 包 ： 4 8 格   /   背 包 升 级 ： 3 6 格 */
+        /* ??????????4 8 ??  /   ??????????3 6 ??*/
         static const char16_t kTier3Text[8] = {
             u'\u5B9A', u'\u5236', u'\u80CC', u'\u5305',
             u'\uFF1A', u'4', u'8', u'\u683C'};
@@ -13658,9 +15301,9 @@ namespace {
         }
     }
 
-    /* "购买（10,000金）" <-> "购买（20,000金）".
+    /* "费???0,000金）" <-> "费???0,000金）".
      *
-     * Same idea: 11 characters, starting "购买", "0,000" at 4..8, ending "金）".
+     * Same idea: 11 characters, starting "费?", "0,000" at 4..8, ending "金）".
      * Only the leading digit at 3 is rewritten. */
     void BagFixResponseText(void* s, bool tier3) {
         if (ManagedStrLen(s) != 11) {
@@ -13719,7 +15362,7 @@ namespace {
                  * object that native code is the only holder of.
                  *
                  * The name is the dialogue line we already rewrote
-                 * ("定制背包：48格"), so SpecialItem's own DisplayName getter --
+                 * ("定制背包??8??), so SpecialItem's own DisplayName getter --
                  * and the LoadString inside it -- never runs.  That getter was
                  * the one thing v331 did that vanilla's purchase does not. */
                 auto grow = reinterpret_cast<void (*)(void*, int)>(g_base + kGrowInventoryOff);
@@ -13965,42 +15608,15 @@ namespace {
      * pure read of two fields. */
     void* SafeCurrentLocation() {
         constexpr uintptr_t kLocRefSlot = 0xC95C228u;
-        /* v639: which of the five ways this answers "nothing" is worth one line.
-         *
-         * The getter is called from eleven places that used to go straight at
-         * 0x14407B0.  "No world yet" (a null location field) is normal and must
-         * stay silent; a *ref* that is null or unreadable is not -- it means
-         * the static slot itself is stale, which is the state that used to be a
-         * data abort.  One line per session is enough to tell them apart. */
-        static int s_locWhy = 0;
         if (g_base == 0) {
             return nullptr;
         }
-        /* Only record once the log is actually open, otherwise the first frame
-         * of the process (where the ref is legitimately null) would latch the
-         * flag and the line would be written to nowhere. */
-        const bool canLog = sdlog::IsOpen();
         void* slot = reinterpret_cast<void*>(g_base + kLocRefSlot);
         if (!RangeReadable(slot, 8u)) {
-            if (s_locWhy == 0 && canLog) {
-                s_locWhy = 1;
-                LOGM("loc: ref slot unreadable");
-            }
             return nullptr;
         }
         void* ref = *reinterpret_cast<void**>(slot);
-        if (ref == nullptr) {
-            if (s_locWhy == 0 && canLog) {
-                s_locWhy = 2;
-                LOGM("loc: ref null");
-            }
-            return nullptr;
-        }
-        if (!Plausible(ref)) {
-            if (s_locWhy == 0 && canLog) {
-                s_locWhy = 3;
-                LOGM("loc: ref %p not plausible", ref);
-            }
+        if (ref == nullptr || !Plausible(ref)) {
             return nullptr;
         }
         unsigned char* cell = reinterpret_cast<unsigned char*>(ref) + 0x30u;
@@ -14432,58 +16048,47 @@ namespace {
 
     /* ================= v337: Automate Lite (箱子 <-> 机器) ==============
      *
-     * 箱子挨着机器放，机器自动进料、自动出货。
-     *
-     * 这不是照搬 PC 的 Automate（10983 行 / 149 个文件，深度依赖 SMAPI
-     * 的事件、配置 UI、i18n、多 mod 集成、联机消息），而是重写它最核心的
-     * 那一段。Automate 2.6.x 改成数据驱动之后，
-     * DataBasedObjectMachine.SetInput 的核心只有一句：
+     * 箱子挨着机器放，机器臊?进料、自动出货??     *
+     * 这不昅???PC ??Automate??0983 ??/ 149 世?件，深度依赖 SMAPI
+     * 的事件?配??UI、i18n、? mod 集成、联机消恼?，?是重写它最核心??     * 那一段?Automate 2.6.x 改成数据驱动之后??     * DataBasedObjectMachine.SetInput 的核心只有一句：
      *
      *     machine.AttemptAutoLoad(container.Inventory, Game1.player)
      *
-     * 而 AttemptAutoLoad 是 **1.6 原版**给自动装载箱（275）写的：
+     * ??AttemptAutoLoad ??**1.6 原版**给自动?载???75）写的：
      *
      *     if (heldObject.Value != null) return false;
      *     foreach (Item item in inventory)
      *         if (performObjectDropInAction(item, probe:false, who)) return true;
      *     return false;
      *
-     * 也就是「遍历箱子里的东西、逐个试能不能塞进机器」这半边原版已经写好了
-     * —— 配方、数量、燃料规则全由游戏自己判断。我们只负责两件事：
-     * 找到「箱子 + 相邻机器」，以及出货时把产物塞进箱子。
-     *
-     * ---- v1 的范围 ----------------------------------------------------
-     *   做：当前场景、上下左右 + 四个斜角、箱子→机器进料、机器→箱子出货、
-     *        小径/地板连接器、树液采集器、鱼塘、容器=普通箱/石箱/大箱/
-     *        大石箱/冰箱
-     *   不做：祝尼魔箱、漏斗、迷你出货箱、祝尼魔小屋/磨坊/筒仓、果树/浆果丛/
-     *        茶树等地形产出、出货优先级、单箱设置、UI 高亮、后台场景
-     *
-     * 出货的清理顺序照抄原版 Object.checkForAction 里手动收成品那一段：
+     * 也就昌遍历?子里的东西??个试能不能塞进机器」这半边原版已经写好??     * —??配方、数量?燃料?则全由游戏自己判斂我仏?负责两件事：
+     * 找到「???+ 相邻机器」，以及出货时把产物塞进箱子??     *
+     * ---- v1 的范??----------------------------------------------------
+     *   做：当前场景、上下左??+ 四个斜?、?子→机器进料、机器→箱子出货??     *        小径/地板连接器?树液采集器、鱼塘????晚?/石?/大?/
+     *        大石??冰?
+     *   不做：?尼魔箱?漏斗?迷你出货?、?尼魔小屋/磨坊/筒仓、果??浆果??
+     *        茶树等地彺?出?出货优先级、单箱?罁UI 高亮、后台场??     *
+     * 出货的清理顺序照抄原??Object.checkForAction 里手动收成品那一段：
      *     heldObject = null; readyForHarvest = false; showNextIndex = false;
      *     ResetParentSheetIndex();
-     * 但**必须先让箱子收下**（Chest.addItem 返回 null）再清状态 —— 否则
-     * 箱子满了就会把产物吞掉。
-     *
-     * 树液采集器（IsTapper）**直接跳过**：原版收完还要
-     * Tree.UpdateTapperProduct 才能进入下一轮，v1 不做那一步，动了会让
-     * 采集器停产。
-     *
+     * ??*必须先?箱子收下**（Chest.addItem 返回 null）再清状??—??否则
+     * 箱子满了就会把产物吞掉??     *
+     * 树液采集噼?IsTapper??*直接跳过**：原版收完还??     * Tree.UpdateTapperProduct 才能进入下一轼?v1 不做那一步，动了会?
+     * 采集器停产??     *
      * ---- 遍历方式 ----------------------------------------------------
-     * 不用字典内部布局（OverlaidDictionary 的私有字段没进元数据，照抄别人
-     * 的 +0x20/+0x28 不可靠），改成按格子扫 + objects.TryGetValue：
-     *     019a1710: ldr x0,[x0,#0x20]   ; compositeDict
+     * 不用字典内部布局（OverlaidDictionary 的?有字段没进元数据，照抄别??     * ??+0x20/+0x28 不可靠），改成按格子??+ objects.TryGetValue??     *     019a1710: ldr x0,[x0,#0x20]   ; compositeDict
      *     019a1714: b   #0x1557770      ; Dictionary<Vector2,Object>.TryGetValue
-     * 100x100 覆盖所有实际地图（农场 80x65），每 30 tick 一次。
-     *
+     * 100x100 覆盖?有实际地图（农场 80x65），??30 tick ?次??     *
      * ---- 箱子识别 ----------------------------------------------------
-     * 用 ParentSheetIndex 130/232（普通箱 / 石箱）。世界里的箱子一定是
-     * Chest 实例（Object.placementAction 用 new Chest(...) 造），所以可以
-     * 直接调 Chest 的方法。这也是 PC Automate 的做法。
-     */
+     * ??ParentSheetIndex 130/232（普通? / 石?）?世界里的?子一定是
+     * Chest 实例（Object.placementAction ??new Chest(...) 造），所以可??     * 直接??Chest 的方法?这也是 PC Automate 的做法??     */
     constexpr bool kAutomate = true;
+    /* v734: scythe-bound connection overlay.  Read-only: it paints the tiles
+     * the group walk accepted (green), machines that joined no group (red) and
+     * the group chests (yellow).  Turning this off removes the draw calls only. */
+    constexpr bool kConnViz = true;
 
-    /* v372: the Mod page switch ("启用自动化").  The hooks themselves are
+    /* v372: the Mod page switch ("吔?臊???).  The hooks themselves are
      * installed unconditionally -- that is a boot-time decision -- so this is
      * the per-frame gate every entry point checks. */
     bool AutomateOn() {
@@ -14531,6 +16136,16 @@ namespace {
     constexpr uintptr_t kAutoLoadOff        = SDV_OFF(kAutoLoadOff,        0x19EBF70u);
     constexpr uintptr_t kItemResetPsiOff    = SDV_OFF(kItemResetPsiOff,    0x15AF470u);
     constexpr uintptr_t kGetMachineDataOff  = SDV_OFF(kGetMachineDataOff,  0x19DB930u);
+    /* v671: Object.OutputMachine(MachineData, MachineOutputRule, Item, Farmer,
+     * GameLocation, bool).  Body address from the 1.6.15 symbol table. */
+    constexpr uintptr_t kOutputMachineOff  = SDV_OFF(kOutputMachineOff,  0x19DECF0u);
+    /* v673: MachineDataUtility.TryGetMachineOutputRule(Object, MachineData,
+     * MachineOutputTrigger, Item, Farmer, GameLocation,
+     * out MachineOutputRule, out MachineOutputTriggerRule,
+     * out MachineOutputRule, out MachineOutputTriggerRule).  Static; body
+     * address from the 1.6.15 symbol table.  Read-only on its inputs, writes
+     * only the four out parameters (all managed refs -> plain pointers). */
+    constexpr uintptr_t kTryGetRuleOff     = SDV_OFF(kTryGetRuleOff,     0x16FF370u);
     constexpr uintptr_t kIsTapperOff        = SDV_OFF(kIsTapperOff,        0x19F6460u);
     /* v338: Chest.updateWhenCurrentLocation -- see the note above the hook. */
     constexpr uintptr_t kChestUpdateOff     = SDV_OFF(kChestUpdateOff,     0x1A0E610u);
@@ -14559,10 +16174,8 @@ namespace {
     constexpr uintptr_t kFarmShipItemOff       = SDV_OFF(kFarmShipItemOff,       0x1398E20u);
     constexpr uintptr_t kHutOutputChestOff  = SDV_OFF(kHutOutputChestOff,  0x12120A0u);
     /* StardewValley.Inventories.Inventory's own methods (same object
-     * Chest.GetItemsForPlayer returns; see v489). */
-    constexpr uintptr_t kInvCountOff        = SDV_OFF(kInvCountOff,        0x15A7A00u);
-    constexpr uintptr_t kInvGetItemOff      = SDV_OFF(kInvGetItemOff,      0x15A7A20u);
-    constexpr uintptr_t kInvSetItemOff      = SDV_OFF(kInvSetItemOff,      0x15A7A40u);
+     * Chest.GetItemsForPlayer returns; see v489).  The constants themselves
+     * now live near kMaxItemsOff, because the backpack code needs them. */
     constexpr uintptr_t kPondOutputOff      = 0x178u;
     constexpr uintptr_t kBuildingTileXOff   = 0x40u;
     constexpr uintptr_t kBuildingTileYOff   = 0x48u;
@@ -14678,7 +16291,7 @@ namespace {
      *
      * The old single-bit tag kMaskTag (0x4000) is still wrong on its own:
      * the field's untouched default 0xFEFFFEFF has bit 14 set, which decoded
-     * to mask 0xEFE and silently switched row 8 (打怪) off. */
+     * to mask 0xEFE and silently switched row 8 (打?? off. */
     constexpr unsigned kDiscMark     = 0x005A0000u;  /* byte 2 */
     /* v426 put the HUD switch in bit 16 of this byte; v427 moved it to bit 12
      * of the preferences int, because this field only reaches the disk with a
@@ -14725,6 +16338,11 @@ namespace {
      * v426 once used bit 16 for the HUD switch; a save carrying that value
      * simply looks "already swept", which only costs one automatic trim. */
     constexpr unsigned kDiscClearedBit = 0x00010000u;  /* bit 16 */
+    /* v774: the last three bits of byte 3.  The marker test covers only
+     * bits 17..23 and bit 0 must stay zero, so 29..31 are free.  Two bits
+     * carry the speed step and one carries the fishing switch. */
+    constexpr unsigned kDiscSpeedShift = 29u;          /* bits 29..30 */
+    constexpr unsigned kDiscFishBit = 0x80000000u;     /* bit 31, set = on */
 
     /* v390: disconnectDay persistence.
      *
@@ -14815,6 +16433,168 @@ namespace {
         return true;
     }
 
+    /* ---- v774: the two Atmosphere cheats, moved into the mod -------------
+     * Byte-for-byte ports of extras/cheats/E7F845093E8CBC68.txt.  Every
+     * "orig" below was read straight out of data/update-E7F84509/main.text.bin,
+     * not copied from a write-up.  Each write is guarded: if a word is neither
+     * the expected original nor our patched value, the whole patch is skipped
+     * (wrong game build, or a cheat file still writing the same address).
+     *
+     * The speed has four steps, not the cheat file's five: the carrier in
+     * disconnectDay has only two spare bits after the fishing switch. */
+    struct CheatWord {
+        uintptr_t off;
+        u32 orig;
+        u32 patched;
+    };
+    /* v776: guard a multi-step patch site against foreign writers, but accept
+     * ANY of OUR steps, not just the current one's orig/patched.  v774/v775
+     * checked only `cur == w.orig || cur == w.patched` where w.orig was always
+     * the vanilla word: the first 1x->2x click wrote fine, but the NEXT click
+     * found the 2x word in memory, which matched neither 4x's vanilla orig
+     * nor its target, so it bailed out.  The label cycled to 8x while the code
+     * stayed at 2x.  A farm reload hid it (ApplyRowSettings starts from the
+     * vanilla word, which passes), matching the "sleeping fixes it" report. */
+    template <size_t N>
+    static bool WordIsLegalAt(uintptr_t off, u32 cur,
+                              const CheatWord (&steps)[N][2]) {
+        for (size_t s = 0; s < N; ++s) {
+            for (size_t k = 0; k < 2; ++k) {
+                if (steps[s][k].off == off &&
+                    (cur == steps[s][k].orig || cur == steps[s][k].patched)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    /* Farmer.getMovementSpeed builds movementMultiplier = 0.066f from these
+     * two movz/movk pairs.  1x writes the originals back, which also undoes
+     * any speed cheat left in the code. */
+    static constexpr CheatWord kSpeedWords[4][2] = {
+        {{0x13DA0BCu, 0x52856048u, 0x52856048u},
+         {0x13DA0C0u, 0x72A7B0E8u, 0x72A7B0E8u}},   /* 1x = vanilla        */
+        {{0x13DA0BCu, 0x52856048u, 0x52856048u},
+         {0x13DA0C0u, 0x72A7B0E8u, 0x72A7C0E8u}},   /* 2x = 0.132          */
+        {{0x13DA0BCu, 0x52856048u, 0x52856048u},
+         {0x13DA0C0u, 0x72A7B0E8u, 0x72A7D0E8u}},   /* 4x = 0.264          */
+        {{0x13DA0BCu, 0x52856048u, 0x52856048u},
+         {0x13DA0C0u, 0x72A7B0E8u, 0x72A7E0E8u}},   /* 8x = 0.528          */
+    };
+    /* BobberBar.update: four reads of bobberInBar become reads of
+     * bobberBarHeight (always nonzero), plus the five timing/threshold
+     * constants and the two condition branches. */
+    static constexpr CheatWord kFishWords[] = {
+        {0x01729248u, 0x52824DE8u, 0x529AE148u},
+        {0x0172924Cu, 0x72A76068u, 0x72A79468u},
+        {0x01728960u, 0x3942F268u, 0xB940CA68u},
+        {0x01728974u, 0x3942F268u, 0xB940CA68u},
+        {0x017289C0u, 0x3942F268u, 0xB940CA68u},
+        {0x01728B48u, 0x3942F268u, 0xB940CA68u},
+        {0x017289E8u, 0x52933348u, 0x529851E8u},
+        {0x017289ECu, 0x72A7D328u, 0x72A79EA8u},
+        {0x017289F8u, 0x52933348u, 0x529851E8u},
+        {0x017289FCu, 0x72A7E328u, 0x72A7AEA8u},
+        {0x01728A78u, 0x529999A8u, 0x52800008u},
+        {0x01728A7Cu, 0x72A7C988u, 0x72A7E008u},
+        {0x01728A90u, 0x529999A8u, 0x52800008u},
+        {0x01728A94u, 0x72B7C988u, 0x72B7E008u},
+        {0x01728A28u, 0x54000940u, 0xD503201Fu},
+        {0x01728A3Cu, 0x540008ABu, 0xD503201Fu},
+    };
+    /* v775: the horse branch of getMovementSpeed adds 4.6f to the rider's
+     * speed before the shared 0.066f multiplier (decompiled line 66403).
+     * These two movz/movk words build that constant.  Changing ONLY this
+     * branch leaves walking speed alone, so the tractor can have its own
+     * 1x/2x/4x/8x while the v774 walk cheat stays independent.
+     *
+     * The numbers are the bonus that makes (2 + bonus) equal k times the
+     * vanilla (2 + 4.6): 11.2 / 24.4 / 50.8.  Buffs and the carrot/book
+     * bonuses are outside this constant, so with those active the effective
+     * ratio is a little under the nominal step -- same behaviour as the
+     * walk-speed cheat, which also leaves addedSpeed alone. */
+    static constexpr CheatWord kTractorSpeedWords[4][2] = {
+        {{0x13DA114u, 0x52866668u, 0x52866668u},
+         {0x13DA118u, 0x72A81268u, 0x72A81268u}},   /* 1x = 4.6   */
+        {{0x13DA114u, 0x52866668u, 0x52866668u},
+         {0x13DA118u, 0x72A81268u, 0x72A82668u}},   /* 2x = 11.2  */
+        {{0x13DA114u, 0x52866668u, 0x52866668u},
+         {0x13DA118u, 0x72A81268u, 0x72A83868u}},   /* 4x = 24.4  */
+        {{0x13DA114u, 0x52866668u, 0x52866668u},
+         {0x13DA118u, 0x72A81268u, 0x72A84968u}},   /* 8x = 50.8  */
+    };
+    static unsigned s_speedApplied = 0;
+    static unsigned s_fishApplied = 0;
+    static unsigned s_cheatSkipped = 0;
+    static unsigned s_tractorSpeedApplied = 0;
+
+    void ApplyTractorSpeedPatch() {
+        exl::patch::RandomAccessPatcher p;
+        const auto& words = kTractorSpeedWords[s_tractorSpeedIdx & 3u];
+        /* v776: accept any of our four steps, not just the current pair. */
+        for (const CheatWord& w : words) {
+            if (!WordIsLegalAt(w.off, p.Read<u32>(w.off), kTractorSpeedWords)) {
+                ++s_cheatSkipped;
+                return;
+            }
+        }
+        for (const CheatWord& w : words) {
+            p.Write<u32>(w.off, w.patched);
+        }
+        s_tractorSpeedApplied = 1u + (s_tractorSpeedIdx & 3u);
+    }
+
+    /* v775: the two tractor rows are buttons, so the generic "row changed"
+     * detector in the click hook never fires for them.  Rebuild and stage
+     * the preferences value here instead, otherwise a speed/range change
+     * would be lost on the next unrelated save. */
+    void CommitTractorPrefs() {
+        g_savedMask = (g_savedMask & 0x000FFFFFu) | TractorPrefBits();
+        if (g_options != nullptr && Plausible(g_options) &&
+            RangeReadable(reinterpret_cast<unsigned char*>(g_options) +
+                              kMaskOff, 4u)) {
+            unsigned char* lo =
+                reinterpret_cast<unsigned char*>(g_options) + kMaskOff;
+            for (int b = 0; b < 4; b++) {
+                lo[b] = static_cast<unsigned char>(
+                    (g_savedMask >> (8 * b)) & 0xFFu);
+            }
+        }
+        s_maskDirty = 1;
+        s_maskFrame = 0;
+    }
+
+    void ApplySpeedPatch() {
+        exl::patch::RandomAccessPatcher p;
+        const auto& words = kSpeedWords[s_speedIdx & 3u];
+        /* v776: accept any of our four steps, not just the current pair. */
+        for (const CheatWord& w : words) {
+            if (!WordIsLegalAt(w.off, p.Read<u32>(w.off), kSpeedWords)) {
+                ++s_cheatSkipped;
+                return;
+            }
+        }
+        for (const CheatWord& w : words) {
+            p.Write<u32>(w.off, w.patched);
+        }
+        s_speedApplied = 1u + (s_speedIdx & 3u);
+    }
+
+    void ApplyFishPatch() {
+        exl::patch::RandomAccessPatcher p;
+        for (const CheatWord& w : kFishWords) {
+            const u32 cur = p.Read<u32>(w.off);
+            if (cur != w.orig && cur != w.patched) {
+                ++s_cheatSkipped;
+                return;
+            }
+        }
+        for (const CheatWord& w : kFishWords) {
+            p.Write<u32>(w.off, s_fishOn != 0u ? w.patched : w.orig);
+        }
+        s_fishApplied = s_fishOn != 0u ? 1u : 2u;
+    }
+
     /* If disconnectDay carries our marker, extract the mask and apply it. */
     void ApplyDisconnectDayMask() {
         unsigned v = ReadDisconnectDay();
@@ -14839,6 +16619,10 @@ namespace {
         s_discAnim = (v & kDiscAnimOffBit) != 0u ? 0u : 1u;
         /* v656: the bundle hint, out of bit 28.  Set = OFF. */
         s_discBundle = (v & kDiscBundleOffBit) != 0u ? 0u : 1u;
+        /* v774: speed step 0=1x..3=8x, and the fishing switch.  An older
+         * save has these bits clear: vanilla speed and fishing off. */
+        s_speedIdx = (v >> kDiscSpeedShift) & 3u;
+        s_fishOn = (v & kDiscFishBit) != 0u ? 1u : 0u;
         /* v533/v536: the sell ratio out of bits 12..15.  0 (never written,
          * e.g. a save made by an older build) means 0 % -- sell nothing.
          * v533 read 0 as "keep everything", which under the old
@@ -14917,7 +16701,8 @@ namespace {
                       (s_discHud == 0 ? kMaskHudOffBit : 0u) |
                       (s_discGift == 0 ? kMaskGiftOffBit : 0u) |
                       (s_discCrop == 0 ? kMaskCropOffBit : 0u) |
-                      (s_discAnim == 0 ? kMaskAnimOffBit : 0u);
+                      (s_discAnim == 0 ? kMaskAnimOffBit : 0u) |
+                      TractorPrefBits();
         /* Reached only after the marker test and the must-zero test both
          * passed, so this is trusted data, not "the function executed". */
         g_maskReady = true;
@@ -14936,11 +16721,26 @@ namespace {
         /* v524: the ratio row is a button, so it is always drawn checked; the
          * value itself is in the label. */
         g_rowOn[kRowKeep] = 1u;
+        /* v774: the speed row is a button too; fishing is an ordinary switch. */
+        g_rowOn[kRowSpeed] = 1u;
+        g_rowOn[kRowFish] = s_fishOn;
+        /* v782: the two tractor rows are buttons as well.  The loop above sets
+         * rows 19/20 from `mask` (bits 1..11 only), i.e. to 0; without restoring
+         * them here the click detector at kRowTractorSpeed/kRowTractorRange sees
+         * a falling edge on the next OptionsPageDraw and advances the step once
+         * per second -- exactly the "1x turns into 2x/4x by itself" report. */
+        g_rowOn[kRowTractorSpeed] = 1u;
+        g_rowOn[kRowTractorRange] = 1u;
         g_tractorOn = g_rowOn[kRowMaster];
         g_mapOn = g_rowOn[kRowMap];
         g_hudOn = g_rowOn[kRowHud];
         g_giftOn = g_rowOn[kRowGift];
         g_cropOn = g_rowOn[kRowCrop];
+        /* v774: a farm load is the first point where the saved settings are
+         * known, so this is where the code patches land. */
+        ApplySpeedPatch();
+        ApplyFishPatch();
+        ApplyTractorSpeedPatch();
     }
 
     /* Write the current switch state into disconnectDay. */
@@ -14967,6 +16767,8 @@ namespace {
                : s_keepPct == 25u ? 2u
                : s_keepPct == 50u ? 3u
                : s_keepPct == 75u ? 4u : 5u) & 0xFu) << kDiscKeepShift) |
+            ((s_speedIdx & 3u) << kDiscSpeedShift) |
+            (s_fishOn != 0u ? kDiscFishBit : 0u) |
             (m & kDiscMaskBits));
         s_flushOk = ok ? 1u : 0u;
         ++s_flushCount;
@@ -15014,12 +16816,15 @@ namespace {
     constexpr unsigned kFlooringSize = 0x60u;
     constexpr unsigned kTreeSize     = 0xE8u;
 
-    /* Object 字段，逐个和 1.6.15.3 的布局对过（那边 5 个偏移完全一致）。 */
+    /* Object 字?，?个??1.6.15.3 的布?对过（那??5 丁?移完全一致）??*/
     constexpr uintptr_t kObjTileLocOff  = 0x0A0u;   /* Object.tileLocation (NetVector2) */
     constexpr uintptr_t kObjBigCraftOff = 0x100u;   /* Object.bigCraftable (NetBool) */
     constexpr uintptr_t kObjReadyOff    = 0x118u;   /* Object.readyForHarvest       */
     constexpr uintptr_t kObjShowNextOff = 0x120u;   /* Object.showNextIndex         */
     constexpr uintptr_t kObjHeldOff     = 0x138u;   /* Object.heldObject (NetRef)   */
+    /* v671: Object.lastInputItem (NetRef<Item>) at 0x148 -- the sample a
+     * duplicator keeps.  OutputMachine reads it when outputRule is null. */
+    constexpr uintptr_t kLastInputOff   = 0x148u;   /* Object.lastInputItem (NetRef) */
     /* Object._hasHeldObject -- a plain bool cache kept in sync by
      * heldObject's change event.  A raw write to heldObject leaves it stale,
      * and Object.updateWhenCurrentLocation dereferences heldObject whenever it
@@ -15049,7 +16854,7 @@ namespace {
      * Off -- see the note in HookGameUpdate. */
     constexpr bool kTraceFlush = false;
 
-    constexpr bool kAutomateLog = false;
+    constexpr bool kAutomateLog = true;   /* v732 diag: grp/auto lines */
     /* v352 bisect switch: false = harvest only, no grouping / feeding /
      * collecting.  Flip back to true once this is settled. */
     constexpr bool kAutomateRun = true;
@@ -15078,6 +16883,18 @@ namespace {
      * drop for a test -- worst case a finished machine keeps its "done"
      * sprite until something else resets it. */
     constexpr bool kAutomateResetPsi = true;
+    /* v673: after collecting a machine's output, probe its OutputCollected
+     * trigger (MachineDataUtility.TryGetMachineOutputRule) exactly like
+     * vanilla's CheckForActionOnMachine, and on a hit call Object.OutputMachine
+     * with the matched rule so the machine re-primes.  That covers the
+     * crystalarium (the machine the user flagged, fixed first in v671/v672)
+     * plus ANY other machine whose rules produce on collect -- mod machines
+     * included.  Machines without an OutputCollected rule (furnaces, kegs...)
+     * never match the probe, so they are untouched.  Machines that re-prime
+     * via other triggers (solar panel / soda machine via DayUpdate, worm bin
+     * via MachinePutDown) don't need this at all.
+     * OFF restores v670 behaviour exactly. */
+    constexpr bool kOutputCollectedReprime = true;
 
     /* v340: frame counter for the harvest/consume cycle. */
     static unsigned s_automateTick = 0;
@@ -15202,7 +17019,7 @@ namespace {
     /* v359: 96 -> 160.  A wire run (see kConnMax) consumes group nodes, and a
      * group that hits the cap just stops expanding -- which would silently cut
      * the far end of a path line off. */
-    constexpr int kGrpMaxNodes    = 160;
+    constexpr int kGrpMaxNodes    = 768;
 
     static void* s_regChests[kRegMaxChests];
     static float s_regChestX[kRegMaxChests];
@@ -15246,6 +17063,33 @@ namespace {
     static int   s_grpChestCount = 0;
     static float s_grpMachX[kRegMaxMachines];
     static float s_grpMachY[kRegMaxMachines];
+    /* v734: connection visualisation, rebuilt by RunAutomation each pass.
+     *   s_vizLive = every tile the group walk accepted (paths, machines, chests)
+     *   s_vizRed  = registered machines that joined NO group ("not connected")
+     * Both are only read while the scythe is held, so nothing is drawn -- and
+     * nothing beyond these small loops is computed -- during normal play. */
+    constexpr int kVizMax = 768;
+    static int   s_vizLiveX[kVizMax];
+    static int   s_vizLiveY[kVizMax];
+    static int   s_vizLiveN = 0;
+    static int   s_vizRedX[kVizMax];
+    static int   s_vizRedY[kVizMax];
+    static int   s_vizRedN = 0;
+    /* v738: the centres are snapshotted with the rest of the pass.  v737 read
+     * s_regMachineCount/s_grpChestIdx at DRAW time, and both are cleared after
+     * every pass and refilled by the harvest hooks frame by frame -- so the
+     * green centre blocks blinked at the 8-frame automation cadence.  Nothing
+     * the draw reads may change between passes. */
+    static int   s_vizCoreX[kRegMaxMachines];
+    static int   s_vizCoreY[kRegMaxMachines];
+    static int   s_vizCoreN = 0;
+    static int   s_vizChestX[kRegMaxChests];
+    static int   s_vizChestY[kRegMaxChests];
+    static int   s_vizChestN = 0;
+    static int   s_vizDraws = 0;      /* frames actually drawn since last beat */
+    static int   s_vizPass = -1;      /* s_stFrame of the pass that filled these */
+    static void* s_vizLoc = nullptr;  /* location the data belongs to */
+    static unsigned char s_vizOn = 0; /* scythe held, decided in the update */
     static void* s_grpMachines[kRegMaxMachines];
     static unsigned char s_grpIsMachine[kRegMaxMachines];
     static int   s_grpMachineCount = 0;
@@ -15275,14 +17119,15 @@ namespace {
      *
      * Only the tile coordinates are kept, never the Flooring object, so a
      * stale entry can at worst connect the wrong tiles -- it cannot dangle. */
-    constexpr int kConnMax      = 160;   /* wire tiles remembered */
-    constexpr int kConnBudget   = 512;   /* terrain lookups per rebuild pass */
+    constexpr int kConnMax      = 768;   /* wire tiles remembered */
+    constexpr int kConnBudget   = 2048;  /* terrain lookups per rebuild pass */
     constexpr int kConnRebuild  = 80;    /* passes between rebuilds (~10 s) */
 
     static int   s_connTiles[kConnMax];
     static int   s_connPass = 0;         /* passes since the last rebuild */
     static void* s_connLoc = nullptr;    /* location the set was built for */
     static int   s_connBudget = 0;
+    static int   s_connMiss = 0;         /* v733: cache-miss lookups this group */
     /* s_connCount / s_connScan are declared next to the other readout counters,
      * because the draw code sits above this point. */
 
@@ -15894,7 +17739,7 @@ namespace {
         if (days < 0) {
             s_cropDbg = dead ? 8u : 7u;
             if (dead) {
-                /* A dead crop is still worth a line -- "已枯萎" is the answer. */
+                /* A dead crop is still worth a line -- "已枯?? is the answer. */
                 s_cropFlags |= 5u;            /* crop + dead */
             }
             return;
@@ -15940,10 +17785,25 @@ namespace {
                 return true;
             }
         }
-        if (!s_connScan || s_connBudget <= 0 || tfDict == nullptr) {
+        if (tfDict == nullptr) {
             return false;
         }
-        --s_connBudget;
+        if (s_connScan) {
+            if (s_connBudget <= 0) {
+                return false;
+            }
+            --s_connBudget;
+        } else {
+            /* v733: a cache-only pass used to give up on every tile the rebuild
+             * had not cached, which cut a long path chain short (only the
+             * nearest machines joined the group).  Spend a hard-capped number
+             * of extra read-only lookups per group on cache misses; whatever is
+             * found is written to the cache, so later passes are cheap. */
+            if (s_connMiss >= 32) {
+                return false;
+            }
+            ++s_connMiss;
+        }
         if (s_connLookups < 0xFFFFu) {
             ++s_connLookups;
         }
@@ -15990,9 +17850,12 @@ namespace {
             return false;
         }
         void* klass = *reinterpret_cast<void**>(feature);
-        if (s_treeKlass != nullptr) {
-            return klass == s_treeKlass;
+        if (s_treeKlass != nullptr && klass == s_treeKlass) {
+            return true;
         }
+        /* v731: the cache used to be an EXACT MethodTable match, so a second
+         * Tree-derived class (or a differently-loaded one) was rejected.  Fall
+         * back to the name check and refresh the cache instead. */
         if (!FeatureNameIs(feature, "StardewValley.TerrainFeatures.Tree")) {
             return false;
         }
@@ -16010,7 +17873,7 @@ namespace {
      * this native frame, which the GC cannot see (the v331 lesson), so passing
      * it on would be a dangling pointer.  Null is what Tree.DayUpdate's own
      * re-prime passes, so this is a shape the game already runs. */
-    void ReprimeTapper(void* tapper) {
+    void ReprimeTapper(void* tapper, void* previous) {
         void* dict = TerrainDict();
         if (dict == nullptr) {
             return;
@@ -16036,7 +17899,7 @@ namespace {
         }
         auto update = reinterpret_cast<void (*)(void*, void*, void*, bool)>(
             g_base + kTapperUpdateOff);
-        update(feature, tapper, nullptr, false);
+        update(feature, tapper, previous, false);
     }
 
     /* v346: record where the automation is, so a crash leaves a trace in the
@@ -16497,6 +18360,7 @@ namespace {
         s_grpMachineCount = 0;
         s_markCount = 0;
         s_grpNodes = 0;
+        s_connMiss = 0;   /* v733: per-group cache-miss budget */
 
         const float cx = s_regChestX[rootIdx];
         const float cy = s_regChestY[rootIdx];
@@ -16573,6 +18437,12 @@ namespace {
                 continue;           /* empty tile / grass / anything else */
             }
             ++s_grpNodes;
+            /* v734: remember every accepted tile for the scythe overlay. */
+            if (s_vizLiveN < kVizMax) {
+                s_vizLiveX[s_vizLiveN] = static_cast<int>(x);
+                s_vizLiveY[s_vizLiveN] = static_cast<int>(y);
+                ++s_vizLiveN;
+            }
 
             PushTile(tail, x + 1.0f, y);
             PushTile(tail, x - 1.0f, y);
@@ -16685,7 +18555,7 @@ namespace {
          * that field holds bare "348" for legacy items AND "(O)348" when the
          * game has qualified it, and on-device the held item's string is
          * bare.  Requiring a prefix therefore rejected every single item and
-         * the whole hint went dark ("献祭没了").
+         * the whole hint went dark ("猥?没了").
          *
          * The discriminator has to come from somewhere else, and the game
          * already maintains one: Item.QualifiedItemId always carries the
@@ -16699,7 +18569,7 @@ namespace {
             return -1;
         }
         const int len = ManagedStrLen(str);
-        if (len < 5 || len > 12) {
+        if (len < 5) {
             return -1;      /* shortest is "(O)16" */
         }
         if (!RangeReadable(reinterpret_cast<unsigned char*>(str) + 0x14,
@@ -17554,6 +19424,17 @@ namespace {
             !RangeReadable(capCell, 4u) || count < 2 || count > 64 ||
             *reinterpret_cast<int*>(capCell) < count ||
             !ListRangeOk(items, count)) {
+            /* v766 DIAG: the entrance-room door opens nothing because this
+             * shape check fails.  Print every input so the next build can be
+             * aimed instead of guessed. */
+            int capVal = -1;
+            (void)capVal;
+            if (capCell != nullptr && RangeReadable(capCell, 4u)) {
+                capVal = *reinterpret_cast<int*>(capCell);
+            }
+            LOGF("elevator: shape list=%p array=%p items=%p count=%d cap=%p capv=%d ok=%d",
+                 list, array, items, count, capCell, capVal,
+                 (items != nullptr && ListRangeOk(items, count)) ? 1 : 0);
             return -1;
         }
         /* "Buildings" doubles as the padding source: MakeFreshString needs a
@@ -18002,6 +19883,7 @@ namespace {
         }
         {
             char ascii[24];
+            (void)ascii;
             int n = 0;
             const int len = ManagedStrLen(sheet);
             for (int i = 0; i < len && i < 22; i++) {
@@ -18065,6 +19947,7 @@ namespace {
             s_locLogged = loc;
             void* nm = LocNameStr(loc);
             char ascii[20];
+            (void)ascii;
             int n = 0;
             const int len = nm != nullptr ? ManagedStrLen(nm) : -1;
             for (int i = 0; i < len && i < 18; i++) {
@@ -18365,11 +20248,50 @@ namespace {
         if (!RangeReadable(shaft, 0x370u)) {
             return false;
         }
+        /* v660: ONLY the desert mine (level >= 121) has a door of ours.
+         *
+         * The tile-112 fallback at the end of this function is vanilla's own
+         * elevator tile, and EVERY valley mine level (1..120) carries one.
+         * Without this check a click on the ordinary mine's elevator was
+         * captured by HookMineCheckAction, which built a fresh
+         * MineElevatorMenu and handed it to RelabelSkullElevatorMenu -- that
+         * rewrites each button's NAME to the desert level (125, 130, ...) while
+         * the LABEL still reads 5, 10, 15.  So the menu looked like the valley
+         * mine's own and every click warped into the Skull Cavern: the
+         * "elevator floors are scrambled at level 20" report (issue #4).
+         *
+         * The level comes from the shaft's own name, the same authoritative
+         * source MaybePrepElevator parses, so it cannot disagree with the
+         * location the game actually built.  Anything unreadable fails closed
+         * and leaves the click to vanilla. */
+        {
+            void* nm = LocNameStr(shaft);
+            const int len = nm != nullptr ? ManagedStrLen(nm) : -1;
+            int lvl = -1;
+            if (len > 15) {
+                int acc = 0;
+                int digits = 0;
+                for (int i = 15; i < len && digits < 4; ++i) {
+                    const char16_t c = ManagedStrChar(nm, i);
+                    if (c < u'0' || c > u'9') {
+                        break;
+                    }
+                    acc = acc * 10 + static_cast<int>(c - u'0');
+                    ++digits;
+                }
+                if (digits > 0) {
+                    lvl = acc;
+                }
+            }
+            if (lvl < 121) {
+                return false;           /* valley mine: vanilla elevator */
+            }
+        }
         /* v596: the door is THREE tiles tall -- take a click anywhere on it.
          *
          * Only the bottom row used to answer, so on the levels where the door
          * ends up at the edge of the lit area the player had to hit one exact
-         * tile that is half hidden by the rock -- "还是能用，就是位置刁钻、不好点".
+         * tile that is half hidden by the rock -- "还是能用，就昽?罈?钻?不好点".
          * The middle and top tiles are ours alone (nothing else of ours is
          * painted there), so widening cannot swallow a vanilla interaction. */
         if (s_elevSpotX >= 0 && tx == s_elevSpotX &&
@@ -18461,8 +20383,10 @@ namespace {
          * clicked tile, plus the menu when the tile is our own door. */
         if (self != nullptr && self == s_entranceLoc) {
             const int tx = static_cast<int>(loc & 0xFFFFFFFFLL);
+            (void)tx;
             const int ty = static_cast<int>(
                 static_cast<unsigned long long>(loc) >> 32);
+            (void)ty;
             LOGF("elevator: entrance click %d,%d", tx, ty);
         }
         if (s_entranceDoor == 1 && self == s_entranceLoc) {
@@ -18501,6 +20425,14 @@ namespace {
                     }
                 }
             }
+        }
+        /* v759: a shop builds its stock from MaxItems while checkAction creates
+         * the menu below (the stock list is an argument to ShopMenu..ctor), so
+         * padding later -- even in InventoryMenu..ctor -- is too late and the
+         * third backpack upgrade kept being offered.  Pad first; the normal
+         * close puts it back to 36 once every menu is shut. */
+        if (DrawerSlots() >= 12) {
+            SetPlayerMaxItems(kBigMaxItems);
         }
         if (s_origLocCheckAction != nullptr) {
             return s_origLocCheckAction(self, loc, vp0, vp1, who);
@@ -18661,16 +20593,22 @@ namespace {
          * 0 % keeps everything, 100 % sells everything that arrives. */
         TrimSellBoxes(farm, pl);
         const int fromBox = sold;
+        (void)fromBox;
 
         /* v1.11 rule, narrowed in v523: a chest touching the bin (or a path
          * that reaches it) still ships everything it holds, but only when no
          * machine shares its group.
          *
-         * The walk is seeded with the bin's footprint and its one-tile ring (the
-         * ring is what makes plain adjacency work), then every connector tile
-         * extends it.  The wire test shares its terrain-lookup budget with the
-         * machine groups, so during a rebuild pass this walk may spend at most
-         * 48 lookups; every other pass is cache-only and costs nothing. */
+         * v726 (优化2): plain adjacency to the bin is GONE.  The walk is
+         * seeded only with ring tiles that are also automation-path
+         * connectors, so a chest must be connected to the bin by the path;
+         * a chest that merely stands next to the bin no longer sells.  The
+         * bin's own footprint is deliberately not seeded.
+         *
+         * Every connector tile then extends the walk.  The wire test shares
+         * its terrain-lookup budget with the machine groups, so during a
+         * rebuild pass this walk may spend at most 48 lookups; every other
+         * pass is cache-only and costs nothing. */
         if (s_regBinCount > 0) {
             void* tfDict = TerrainDict();
             constexpr int kShipWalkMax = 128;
@@ -18683,10 +20621,20 @@ namespace {
                 const int h = s_regBinH[b];
                 for (int y = y0 - 1; y <= y0 + h; ++y) {
                     for (int x = x0 - 1; x <= x0 + w; ++x) {
-                        if (walkN < kShipWalkMax) {
-                            walk[walkN++] = PackTile(static_cast<float>(x),
-                                                     static_cast<float>(y));
+                        const bool inside =
+                            (x >= x0 && x < x0 + w && y >= y0 && y < y0 + h);
+                        if (inside) {
+                            continue;   /* the bin itself is not a path */
                         }
+                        if (walkN >= kShipWalkMax) {
+                            break;
+                        }
+                        if (!ConnectorAt(tfDict, static_cast<float>(x),
+                                         static_cast<float>(y))) {
+                            continue;
+                        }
+                        walk[walkN++] = PackTile(static_cast<float>(x),
+                                                 static_cast<float>(y));
                     }
                 }
             }
@@ -18763,6 +20711,7 @@ namespace {
 
     void RunAutomation() {
         s_dbgRegChests = static_cast<unsigned>(s_regChestCount);
+        s_vizLiveN = 0;      /* v734: rebuilt by BuildGroup below */
         /* v529 DIAG: nearest registered chest's colour fields. */
         s_dbgChestTint = 0u;
         s_dbgChestPick = 0u;
@@ -18810,8 +20759,18 @@ namespace {
          * that would let a later pass spend lookups without a fresh budget. */
         void* tfDict = TerrainDict();
         void* locNow = SafeCurrentLocation();
+        /* v739: while the scythe overlay is up, the player is editing paths and
+         * watching the result, so the wire set is rebuilt on EVERY pass instead
+         * of every kConnRebuild of them.
+         *
+         * The cache only ever stores positives (ConnectorAt writes a tile it
+         * found to be a floor), so a REMOVED path stayed "connected" until the
+         * next full rebuild -- up to 80 passes, ~10 s.  That is the lag the
+         * overlay showed.  A rebuild pass costs the walk's own lookups (~300),
+         * so this is paid only while the scythe is in hand. */
+        const int connRebuildEvery = (s_vizOn != 0) ? 1 : kConnRebuild;
         if (tfDict != nullptr &&
-            (locNow != s_connLoc || s_connPass >= kConnRebuild)) {
+            (locNow != s_connLoc || s_connPass >= connRebuildEvery)) {
             s_connLoc = locNow;
             s_connPass = 0;
             s_connCount = 0;
@@ -18905,6 +20864,15 @@ namespace {
                 continue;
             }
             BuildGroup(c, tfDict);
+            if (kAutomateLog) {
+                LOGF("grp: chest=(%d,%d) n=%d nodes=%u",
+                     (int)s_regChestX[c], (int)s_regChestY[c],
+                     (int)s_grpMachineCount, s_grpNodes);
+                for (int gm = 0; gm < s_grpMachineCount && gm < 16; ++gm) {
+                    LOGF("grp: m=(%d,%d)", (int)s_grpMachX[gm],
+                         (int)s_grpMachY[gm]);
+                }
+            }
             if (s_grpMachineCount == 0 || s_grpChestCount == 0) {
                 continue;
             }
@@ -18927,6 +20895,31 @@ namespace {
                  * happens below once the machine has been reset -- same order
                  * as vanilla's checkForAction. */
                 const bool isTapper = IsTapperBySprite(machine);
+                /* v730: Chest.addItem returning null means the item was fully
+                 * absorbed -- either into a NEW slot (the chest now holds this
+                 * exact object) or MERGED into an existing stack (this object is
+                 * freed).  Only the new-slot case may be handed to
+                 * UpdateTapperProduct as previousOutput; on a merge the pointer
+                 * dangles.  Probe the group's chests BEFORE storing. */
+                bool willMerge = false;
+                if (held != nullptr && s_grpChestCount > 0) {
+                    void* willMergeId = reinterpret_cast<void* (*)(void*)>(
+                        g_base + kGetItemIdOff)(held);
+                    if (willMergeId != nullptr && Plausible(willMergeId)) {
+                        auto wmGetItems = reinterpret_cast<void* (*)(void*)>(
+                            g_base + kChestGetItemsOff);
+                        auto wmContains = reinterpret_cast<bool (*)(void*, void*)>(
+                            g_base + kInvContainsIdOff);
+                        for (int wi = 0; wi < s_grpChestCount; wi++) {
+                            void* wmInv = wmGetItems(s_grpChests[wi]);
+                            if (wmInv != nullptr && Plausible(wmInv) &&
+                                wmContains(wmInv, willMergeId)) {
+                                willMerge = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 TraceStep(0x21u, machine);
                 if (kAutomateLog) {
                     LOGF("auto: out try psi=%d grp=%d/%d",
@@ -18981,10 +20974,61 @@ namespace {
                 if (kAutomateResetPsi) {
                     resetPsi(machine);
                 }
+                /* v673 OUTPUT-COLLECTED REPRIME (generalises v671/v672's
+                 * duplicator fix).  Vanilla's CheckForActionOnMachine, right
+                 * after taking the output, probes the machine's
+                 * OutputCollected trigger and re-primes with the matched rule;
+                 * the crystalarium's infinite copy relies on it.  Our raw
+                 * collect loop cleared heldObject but skipped the probe,
+                 * leaving such a machine idle with its sample stuck inside.
+                 *
+                 * TryGetMachineOutputRule is read-only on inputItem (rule
+                 * matching only), so passing the collected object instead of
+                 * vanilla's getOne() clone is safe.  OutputMachine receives
+                 * the machine's retained lastInputItem sample (null for
+                 * inputless machines -- the same call vanilla makes at
+                 * Object.cs:4502).  MachineOutputTrigger.OutputCollected = 2.
+                 * The four out params are managed refs: plain stack slots.
+                 * Order matters: this runs BEFORE ReprimeTapper below, same
+                 * slot vanilla uses. */
+                if (kOutputCollectedReprime) {
+                    void* mdata = GetMachineDataOf(machine);
+                    if (mdata != nullptr && Plausible(mdata) &&
+                        pl != nullptr && locNow != nullptr) {
+                        void* rule = nullptr;
+                        void* trigRule = nullptr;
+                        void* ruleNoCnt = nullptr;
+                        void* trigNoCnt = nullptr;
+                        using TryGetRuleFn = bool (*)(void*, void*, int,
+                            void*, void*, void*,
+                            void**, void**, void**, void**);
+                        auto tryGetRule = reinterpret_cast<TryGetRuleFn>(
+                            g_base + kTryGetRuleOff);
+                        bool hit = tryGetRule(machine, mdata,
+                                              2 /* OutputCollected */, held,
+                                              pl, locNow,
+                                              &rule, &trigRule,
+                                              &ruleNoCnt, &trigNoCnt);
+                        if (hit && rule != nullptr && Plausible(rule)) {
+                            void* sample = NetObjValue(machine, kLastInputOff);
+                            if (sample == nullptr || Plausible(sample)) {
+                                using OutputMachineFn = bool (*)(
+                                    void*, void*, void*, void*, void*, void*,
+                                    bool);
+                                auto outputMachine =
+                                    reinterpret_cast<OutputMachineFn>(
+                                        g_base + kOutputMachineOff);
+                                outputMachine(machine, mdata, rule, sample,
+                                              pl, locNow, false);
+                                TraceStep(0x25u, machine);
+                            }
+                        }
+                    }
+                }
                 if (isTapper) {
                     /* Same slot as vanilla: after the reset, so the new product
                      * is not immediately wiped by the reset above. */
-                    ReprimeTapper(machine);
+                    ReprimeTapper(machine, willMerge ? nullptr : held);
                 }
                 TraceStep(0x23u, machine);
                 if (kAutomateLog) {
@@ -19032,6 +21076,55 @@ namespace {
         /* v521: and finally the shipping bin, so items a machine could still
          * take are never sold. */
         ShipGroupLeftovers(locNow, pl);
+
+        /* v734: machines that never joined a group this pass are the "not
+         * connected" set the scythe overlay paints red.  Pointer/tile compares
+         * only, no managed calls, and only over the registered lists. */
+        s_vizRedN = 0;
+        for (int i = 0; i < s_regMachineCount && s_vizRedN < kVizMax; ++i) {
+            const int mx = static_cast<int>(s_regMachX[i]);
+            const int my = static_cast<int>(s_regMachY[i]);
+            bool live = false;
+            for (int j = 0; j < s_vizLiveN; ++j) {
+                if (s_vizLiveX[j] == mx && s_vizLiveY[j] == my) {
+                    live = true;
+                    break;
+                }
+            }
+            if (!live) {
+                s_vizRedX[s_vizRedN] = mx;
+                s_vizRedY[s_vizRedN] = my;
+                ++s_vizRedN;
+            }
+        }
+        s_vizPass = static_cast<int>(s_stFrame);
+        s_vizLoc = locNow;
+        /* v738: freeze the centre sets too.  The draw must not read the live
+         * registry: s_regMachineCount is zeroed after every pass and refilled
+         * by the harvest hooks frame by frame, which made the centre blocks
+         * blink at the automation cadence. */
+        s_vizCoreN = 0;
+        for (int i = 0; i < s_regMachineCount && s_vizCoreN < kRegMaxMachines; ++i) {
+            const int mx = static_cast<int>(s_regMachX[i]);
+            const int my = static_cast<int>(s_regMachY[i]);
+            for (int j = 0; j < s_vizLiveN; ++j) {
+                if (s_vizLiveX[j] == mx && s_vizLiveY[j] == my) {
+                    s_vizCoreX[s_vizCoreN] = mx;
+                    s_vizCoreY[s_vizCoreN] = my;
+                    ++s_vizCoreN;
+                    break;
+                }
+            }
+        }
+        s_vizChestN = 0;
+        for (int i = 0; i < s_grpChestCount && s_vizChestN < kRegMaxChests; ++i) {
+            const int idx = s_grpChestIdx[i];
+            if (idx >= 0 && idx < kRegMaxChests) {
+                s_vizChestX[s_vizChestN] = static_cast<int>(s_regChestX[idx]);
+                s_vizChestY[s_vizChestN] = static_cast<int>(s_regChestY[idx]);
+                ++s_vizChestN;
+            }
+        }
 
         if (kAutomateLog && (s_feedOk || s_feedTry || s_feedBusy)) {
             /* sdlog11: one exact line per pass that touched the feed path.
@@ -19083,6 +21176,17 @@ namespace {
         }
         if (++s_automateTick >= static_cast<unsigned>(kAutomateInterval)) {
             s_automateTick = 0;
+            /* v709: the heartbeat below reports the cycle that just finished, so
+             * the counts have to be read before they are cleared.  Without them
+             * the line only proved "the loop runs", not "it saw anything". */
+            const int prevChest = s_regChestCount;
+            (void)prevChest;
+            const int prevMach = s_regMachineCount;
+            (void)prevMach;
+            const int prevBin = s_regBinCount;
+            (void)prevBin;
+            const unsigned prevPasses = s_autoPasses;
+            (void)prevPasses;
             s_regChestCount = 0;
             s_regMachineCount = 0;
             s_regPondCount = 0;
@@ -19107,7 +21211,16 @@ namespace {
                  * two logged numbers still tells how much ran unlogged. */
                 const unsigned hb = ++s_autoHb;
                 if ((hb % 32u) == 0u) {
-                    LOGL("auto: hb %u", hb);
+                    /* v676: drop/svcfail ride along so a silent stretch can be
+                     * attributed.  svcfail>0 means the SVC is being refused
+                     * (retail process without debug permission), which looks
+                     * exactly like a freeze unless it is stated. */
+                    /* v709: on= switch, c/m/bin = what the last cycle
+                     * registered, ps = passes actually run (RunAutomation
+                     * increments it), pz = the v487 menu pause counter.
+                     * A stuck automation that keeps ticking now looks like
+                     * "on=1 c=0 m=0 ps=<same number>", which is the answer to
+                     * "why is it doing nothing". */
                 }
             }
         }
@@ -19323,11 +21436,84 @@ namespace {
     void HookObjectUpdate(void* self, void* gameTime) {
 
         HIT_NO_WORLD(objectupdate);
+        /* v688: witness that the object sweep was reached this frame.
+         * v689: added the call index and the pointer (every 64th).
+         * v690: EVERY object, with its item id and its tile.
+         *
+         * The v689 export settled two things: the hang is real (twelve
+         * consecutive `nothing new` exports, seq frozen for ~24 s) and it
+         * happens inside this sweep -- o-in present, obj marks up to n=128
+         * present, o-out absent.  The pointer at n=128 was the same value on
+         * every frame (0000006B6AC74480), so the dictionary hands the objects
+         * out in a stable order; the culprit therefore sits at a fixed index
+         * between 129 and whatever the frame's total is (128..191 here).
+         *
+         * An index alone is not actionable, so each line also carries:
+         *   id  Object.parentSheetIndex  (+0x68 NetInt)  -- what the object IS
+         *   t   Object.tileLocation      (+0xA0 NetVector2) -- where it sits
+         *
+         * The tile is the important half: the tractor logs `tr t=X,Y` for every
+         * tile it touches, so if the object that stops the sweep sits on a tile
+         * the tractor just worked, the two logs line up and the causal chain is
+         * closed without any further guessing.
+         *
+         * Volume: ~26 B per line, 128..256 objects per frame, so roughly
+         * 3.5..6.5 KB per frame (~250..400 KB/s).  That shortens the ring to a
+         * couple of seconds, which is enough -- the hang is the LAST thing in
+         * the ring and the tractor's last action is a few frames before it.
+         *
+         * Reads are direct (no RangeReadable): `self` is a live Object handed
+         * to us by the game's own sweep, so its Net* wrappers are valid; only
+         * the null case is guarded. */
+        /* v693: the line is written on the way OUT of the object's own update,
+         * not on the way in.  Entry logging cannot tell "the sweep reached the
+         * last object" from "the last object finished updating" -- both print
+         * the same count, and that ambiguity is exactly what made v688/v689
+         * read "stuck at object 129" when the sweep had in fact completed.
+         *
+         * On exit the last line tells them apart:
+         *   last n == this frame's total -> froze AFTER the whole sweep
+         *   last n == total - 1          -> froze INSIDE the last object's own
+         *                                   update, and id/t name the subject */
+        const bool dbgObjLog = kDiagHot && (s_worldAlive != 0);
+        int oid = -1;
+        int otx = -1;
+        (void)otx;
+        int oty = -1;
+        (void)oty;
+        if (dbgObjLog) {
+            ++s_objCount;
+            s_objMarkFrame = s_stFrame;
+            s_gpSeen = s_objCount;   /* v695: what the gp probe reports */
+            if (self != nullptr) {
+                const unsigned char* base = static_cast<const unsigned char*>(self);
+                void* idWrap = nullptr;
+                __builtin_memcpy(&idWrap, base + kItemParentSheetOff, sizeof(idWrap));
+                if (idWrap != nullptr) {
+                    __builtin_memcpy(&oid, static_cast<unsigned char*>(idWrap) + kNetValueOff,
+                                     sizeof(oid));
+                }
+                void* locWrap = nullptr;
+                __builtin_memcpy(&locWrap, base + kObjTileLocOff, sizeof(locWrap));
+                if (locWrap != nullptr) {
+                    float fx = 0.0f;
+                    float fy = 0.0f;
+                    __builtin_memcpy(&fx, static_cast<unsigned char*>(locWrap) + kNetValueOff, 4u);
+                    __builtin_memcpy(&fy, static_cast<unsigned char*>(locWrap) + kNetValueOff + 4u, 4u);
+                    if (fx > -1.0f && fx < 200.0f && fy > -1.0f && fy < 200.0f) {
+                        otx = static_cast<int>(fx + 0.5f);
+                        oty = static_cast<int>(fy + 0.5f);
+                    }
+                }
+            }
+        }
         if (AutomateOn() && s_collecting && self != nullptr) {
             RegHarvest(self);
         }
         if (s_origObjectUpdate != nullptr) {
             s_origObjectUpdate(self, gameTime);
+        }
+        if (dbgObjLog) {
         }
     }
 
@@ -19523,6 +21709,20 @@ namespace {
     constexpr unsigned kTrkStoreBufOff       = SDV_OFF(kTrkStoreBufOff, 0x10u);
     /* List<T>.Add -- only used when the characters list has no spare capacity. */
     constexpr uintptr_t kListAddOff = SDV_OFF(kListAddOff, 0x1709C90u);
+    /* v723: NetCollection<NPC>.Add(T item) / Remove(T item), taken from the AOT
+     * metadata dump `.tmp/meta_netcollection_npc.json`:
+     *   Add    body 0xD54540  (Guid.NewGuid + elements.Add; its OnValueAdded
+     *                          handler appends to BOTH guids and list)
+     *   Remove body 0x12193A0 (walks guids, elements.Remove; OnValueRemoved
+     *                          shifts BOTH guids and list)
+     * These are the only safe way to change GameLocation.characters.  The old
+     * hand-rolled List<NPC> writes moved the element list but not the parallel
+     * guid list, and the next game bookkeeping pass then removed the wrong NPC
+     * -- that is where the duplicated villagers came from. */
+    constexpr uintptr_t kNetCollectionAddOff =
+        SDV_OFF(kNetCollectionAddOff, 0x50B8DF8u);
+    constexpr uintptr_t kNetCollectionRemoveOff =
+        SDV_OFF(kNetCollectionRemoveOff, 0x12193A0u);
     /* v261: summon the existing tractor to the player instead of making them
      * walk to it.  Character.position (+0x58) is a NetPosition OBJECT, not a
      * plain Vector2 -- get_Position 0x12202a0 is `ldr x8,[x0,#0x58]` then a
@@ -19587,6 +21787,93 @@ namespace {
     constexpr unsigned  kAnimalEntryRectOff   = SDV_OFF(kAnimalEntryRectOff, 0x50u);
     constexpr uintptr_t kFindAnimalsOff       = SDV_OFF(kFindAnimalsOff, 0x1712830u);
     constexpr unsigned kToolLastUserOff = SDV_OFF(kToolLastUserOff, 0xF0u);
+
+    /* v786: a wand built by a save editor crashes the game on warp.
+     *
+     * StardewValley.Tools.Wand::wandWarpForReal (0x1B67130) is the method that
+     * finally executes the warp once the fade-out has finished.  The game
+     * reaches it through a delegate held by ScreenFade::UpdateGlobalFade, not
+     * through the normal use path, and its body ends with
+     *
+     *     1b671bc  ldr  x8,[x19,#240]     ; this.lastUser  (Tool +0xF0)
+     *     1b671c0  strb wzr,[x8,#1649]    ; <- faults when lastUser is null
+     *     1b671c4  ldr  x8,[x19,#240]
+     *     1b671c8  str  wzr,[x8,#1508]
+     *     ...
+     *     0x13B8DF0                      ; Farmer::set_CanMove
+     *
+     * with no null check anywhere.  The only thing that normally fills this
+     * field is Tool::beginUsing (`str x19,[x20,#240]` at 0x1B3F2A0), which an
+     * item injected straight into the save never goes through -- so its
+     * lastUser is still zero and the first warp is a data abort at
+     * 0x1b671c0, Fault Address 0.  Three reports match that frame exactly:
+     * 11-29 23:07, 11-29 23:43 and 12-09 21:45 (the last one on a wand the
+     * user made with a save editor).
+     *
+     * The repair is a single write of the value the field is defined to hold
+     * -- "the farmer who last used this tool".  It only fires when the field
+     * is still null, so a wand that was really used is left alone, and the
+     * original method runs afterwards exactly as before. */
+    constexpr uintptr_t kWandWarpRealOff = SDV_OFF(kWandWarpRealOff, 0x1B67130u);
+    using WandWarpRealFn = void (*)(void*);
+    WandWarpRealFn s_origWandWarpReal = nullptr;
+
+    void HookWandWarpReal(void* self) {
+        if (s_origWandWarpReal == nullptr) {
+            return;
+        }
+        if (self != nullptr && Plausible(self)) {
+            void** lastUser = reinterpret_cast<void**>(
+                static_cast<char*>(self) + kToolLastUserOff);
+            if (RangeReadable(lastUser, sizeof(void*)) && *lastUser == nullptr) {
+                void* pl = CarryPlayer();
+                if (pl != nullptr) {
+                    *lastUser = pl;
+                }
+            }
+        }
+        s_origWandWarpReal(self);
+    }
+
+    /* v791: Island Field Office (姜岛办公室捐赠界面) -- the one menu whose
+     * background box is the whole menu rect instead of the narrow panel the
+     * other container menus use (see the note at the 48-slot patch site).
+     *
+     * Its height is `600 + 2*border`, fixed by MenuWithInventory..ctor, and the
+     * border takes ~72px off the bottom.  Vanilla draws 3 rows there and lands
+     * flush; our 4th row hangs onto the border.  The box cannot be grown at the
+     * shared ctor (every shop and chest would grow with it), so it is grown
+     * here, per instance, once:
+     *
+     *   IClickableMenu.height is at +0x34 (`ldr w3,[x19,#52]` -> drawDialogueBox
+     *   at 0x17EFC8C), and the ctor returns `this`, so a plain entry hook that
+     *   calls the original and then bumps the field is enough.
+     *
+     * Only the height changes, so only the bottom edge moves: y, the donation
+     * board (drawn at y+96) and the grid (y+308) all stay put, and the two
+     * buttons anchored to `y+height-...` follow the new bottom. */
+    constexpr uintptr_t kFieldOfficeCtorOff = SDV_OFF(kFieldOfficeCtorOff, 0x178B830u);
+    constexpr int kMenuHeightOff = 0x34;      /* IClickableMenu.height */
+    using FieldOfficeCtorFn = void* (*)(void*, void*);
+    FieldOfficeCtorFn s_origFieldOfficeCtor = nullptr;
+
+    void* HookFieldOfficeCtor(void* self, void* arg) {
+        if (s_origFieldOfficeCtor == nullptr) {
+            return self;
+        }
+        void* made = s_origFieldOfficeCtor(self, arg);
+        void* menu = (made != nullptr) ? made : self;
+        if (menu != nullptr && Plausible(menu)) {
+            int* height = reinterpret_cast<int*>(
+                static_cast<char*>(menu) + kMenuHeightOff);
+            if (RangeReadable(height, sizeof(int))
+                && *height > 0 && *height < 4096) {
+                *height += 0x40;
+            }
+        }
+        return menu;
+    }
+
     /* v263: the movement lock the swing animation sets.  Farmer.canMove is a
      * PLAIN bool byte at +0x640 (forceCanMove 0x13db1e0 does
      * `strb w8,#1,[x19,#0x640]`), freezePause is an int at +0x704 (same
@@ -19777,7 +22064,7 @@ namespace {
         /* A cask is checked FIRST, before the minutes path -- the same order
          * UI Info Suite 2 uses.  Hardware showed why: a cask does carry a
          * minutesUntilReady, and it is a huge sentinel (the cellar read
-         * "还剩 624 天 13 小时" for a wine that has 56 days left).  Its real
+         * "还剩 624 ??13 小时" for a wine that has 56 days left).  Its real
          * progress is daysToMature / agingRate, so those two fields win. */
         if (IsCask(obj)) {
             float aging = 0.0f;
@@ -19817,7 +22104,7 @@ namespace {
          * different sheet, so the table's answer wins whenever it has one. */
         /* v464: NO managed call here any more.
          *
-         * v460 asked Object.loadDisplayName for the composed name ("杨桃酒").
+         * v460 asked Object.loadDisplayName for the composed name ("杨???).
          * It worked on its own, but hardware showed automation stalling at the
          * moment a machine finished -- and the user traced it back to this
          * change.  The function dereferences preserve / preservedParentSheetIndex
@@ -20014,12 +22301,35 @@ namespace {
     /* Any fixed 128-bit value.  It only has to not collide with a real horse. */
     constexpr u64 kTractorGuidLo = 0x4B1D7E4C5A9F0001ull;
     constexpr u64 kTractorGuidHi = 0x9A3C5E7F2D1B0A09ull;
-    /* Tool.tilesAffected does power++ then lays out tiles by facing direction;
-     * 3 becomes a 3x3 cross. */
-    constexpr int kTractorPower = 3;
-    /* Radius used for the tools that do NOT go through tilesAffected (see
-     * AutoTractorUse): 1 gives the same 3x3 footprint. */
-    constexpr int kTractorRadius = 1;
+    /* v775: the work range is no longer a constant.  Step 0 is 1x1, step 1 is
+     * the old 3x3, step 2 is a 5x5.  These are the values Tool.tilesAffected
+     * branches on: `cmp w20,#5` builds the 5x5 square, `cmp w20,#1 / b.lt`
+     * returns with the centre tile only, 3 builds the 3x3 ring.  The explicit
+     * tile loops below use the matching radius.
+     *
+     * v788: these are FORCED onto every tilesAffected call made from our
+     * tractor (HookTilesAffected), not merely raised.  "Leave it alone" was
+     * never a valid 1x1 -- see the note there. */
+    /* v780: step 3 is the hidden step -- work range stays at the old 3x3 so
+     * functionality is unchanged, only the on-screen grid is suppressed (see
+     * DrawTractorRange).  Steps 0/1/2 are 1x1/3x3/5x5 as before. */
+    static int TractorRadius() {
+        switch (s_tractorRangeIdx & 3u) {
+        case 0u:  return 0;          /* 1x1 */
+        case 2u:  return 2;          /* 5x5 */
+        default:  return 1;          /* 3x3, also the hidden step 3 */
+        }
+    }
+    static int TractorPower() {
+        switch (s_tractorRangeIdx & 3u) {
+        case 0u:  return 0;          /* 1x1: tilesAffected keeps the centre tile */
+        case 2u:  return 5;          /* 5x5 */
+        default:  return 3;          /* 3x3, also the hidden step 3 */
+        }
+    }
+    /* v775: the old v691 "axe centre only" diagnostic is gone with the
+     * closed hang investigation; all tools now share the range chosen by
+     * the menu button or the ZL + D-pad combo. */
 
     static bool s_tractorTried = false;
     static void* s_tractor = nullptr;
@@ -20034,66 +22344,21 @@ namespace {
      * If the buffer is full we give up.  List<T>.Add is deliberately not called
      * from native code (v212), and writing past the end would corrupt the
      * location -- which is a save-corrupting bug, not a cosmetic one. */
-    bool AppendToCharacters(void* loc, void* npc) {
+        bool AppendToCharacters(void* loc, void* npc) {
+        if (loc == nullptr || npc == nullptr) {
+            return false;
+        }
         void* coll = *reinterpret_cast<void**>(static_cast<char*>(loc) + kTrkCharsOff);
         if (coll == nullptr || !Plausible(coll)) {
             return false;
         }
-        void* list = *reinterpret_cast<void**>(static_cast<char*>(coll) + kTrkCollListOff);
-        if (list == nullptr || !Plausible(list)) {
-            return false;
-        }
-        void* store = *reinterpret_cast<void**>(static_cast<char*>(list) + kTrkListStoreOff);
-        if (store == nullptr || !Plausible(store)) {
-            return false;
-        }
-        const int n = *reinterpret_cast<int*>(static_cast<char*>(list) + kTrkListSizeOff);
-        /* Capacity is a DOUBLE dereference -- this is the layout the project
-         * already established empirically (List indexer 0x11521E0 / 0x1203A70):
-         *     n        = *(int*)(list + 0x18)
-         *     wrapper  = *(void**)(list + 0x10)
-         *     capacity = *(int*)(*(void**)(wrapper + 0x20))
-         *     buffer   = *(void**)(wrapper + 0x10)
-         * Reading the int at wrapper+0x20 directly would give a pointer's low
-         * half, the "is there room" test would then always pass, and the write
-         * below would run past the end of the array. */
-        void* capCell = *reinterpret_cast<void**>(static_cast<char*>(store) + kTrkStoreCapOff);
-        if (capCell == nullptr || !Plausible(capCell)) {
-            return false;
-        }
-        const int cap = *reinterpret_cast<int*>(capCell);
-        void* buf = *reinterpret_cast<void**>(static_cast<char*>(store) + kTrkStoreBufOff);
-        /* v557: a sanity band on the size, an inconsistent capacity, and the
-         * real requirement -- n+1 pointers have to fit inside the buffer.
-         * Plausible(buf) alone only proved the page was mapped. */
-        if (buf == nullptr || n < 0 || n > 4096 || cap < n || cap > 65536 ||
-            !ListRangeOk(buf, n + 1)) {
-            return false;
-        }
-        if (n < cap) {
-            /* Fast path: room already allocated.  No managed call, no GC. */
-            reinterpret_cast<void**>(buf)[n] = npc;
-            *reinterpret_cast<int*>(static_cast<char*>(list) + kTrkListSizeOff) = n + 1;
-            return true;
-        }
-        /* v260: the list is FULL -- a brand-new save starts with an empty
-         * characters list whose capacity is 0, so the old "give up" branch made
-         * the tractor impossible to summon on any fresh farm, silently.
-         *
-         * List<T>.Add (0x1709C90) is exactly this layout and grows the array
-         * itself:
-         *     1709cb8  ldr x9,[x19,#0x10]   ; wrapper
-         *     1709cbc  ldr w8,[x19,#0x18]   ; _size
-         *     1709cc0  ldr x10,[x9,#0x20]   ; capacity cell
-         *     1709cc8  cmp w8,w10
-         *     1709cd0  b.eq -> 0x1710920 EnsureCapacity(1)
-         *     1709d00  str x20,[x9,w8,sxtw #3]  ; buffer[_size] = item
-         * so calling it is the same two-dereference layout, just with growth.
-         *
-         * Allocating here is safe: this runs in the Update pass
-         * (pressUseToolButton), never in the draw pass -- the v212 rule about
-         * not calling List.Add was about appending from drawHUD. */
-        reinterpret_cast<void (*)(void*, void*)>(g_base + kListAddOff)(list, npc);
+        /* v723: NetCollection<NPC>.Add(T item).  The game generates the Guid
+         * and inserts into `elements`, whose OnValueAdded handler appends to
+         * BOTH the guid list and the element list.  The old hand-rolled buffer
+         * write left those two arrays one apart; the next bookkeeping pass
+         * then removed the wrong NPC (duplicated villagers in the save). */
+        reinterpret_cast<void (*)(void*, void*)>(g_base + kNetCollectionAddOff)(
+            coll, npc);
         return true;
     }
 
@@ -20139,41 +22404,45 @@ namespace {
      * warps, so a horse ridden off the farm still claims to live on the farm.
      * Dismount elsewhere and it sits in a list that is not being drawn: the
      * "sometimes the horse disappears" report. */
-    bool RemoveFromCharacters(void* loc, void* npc) {
+        bool RemoveFromCharacters(void* loc, void* npc) {
+        if (loc == nullptr || npc == nullptr || !Plausible(loc)) {
+            return false;
+        }
         void* coll = *reinterpret_cast<void**>(static_cast<char*>(loc) + kTrkCharsOff);
         if (coll == nullptr || !Plausible(coll)) {
             return false;
         }
-        void* list = *reinterpret_cast<void**>(static_cast<char*>(coll) + kTrkCollListOff);
+        /* v780: verify the NetCollection internals before calling the game's
+         * Remove.  A location unloaded by a Ginger Island warp still passes
+         * Plausible() but its backing lists are gone, and NetCollection.Remove
+         * then data-aborts reading a null `_items` (crash 01795891040).  The
+         * same List<T> layout FindTractorIn already trusts: list -> store ->
+         * buffer, with a sane count. */
+        void* list = *reinterpret_cast<void**>(
+            static_cast<char*>(coll) + kTrkCollListOff);
         if (list == nullptr || !Plausible(list)) {
             return false;
         }
-        void* store = *reinterpret_cast<void**>(static_cast<char*>(list) + kTrkListStoreOff);
+        void* store = *reinterpret_cast<void**>(
+            static_cast<char*>(list) + kTrkListStoreOff);
         if (store == nullptr || !Plausible(store)) {
             return false;
         }
-        const int n = *reinterpret_cast<int*>(static_cast<char*>(list) + kTrkListSizeOff);
-        if (n <= 0 || n > 512) {
+        const int n = *reinterpret_cast<int*>(
+            static_cast<char*>(list) + kTrkListSizeOff);
+        if (n < 0 || n > 512) {
             return false;
         }
-        void* buf = *reinterpret_cast<void**>(static_cast<char*>(store) + kTrkStoreBufOff);
-        /* v557: n entries have to fit, not just the first byte. */
+        void* buf = *reinterpret_cast<void**>(
+            static_cast<char*>(store) + kTrkStoreBufOff);
         if (!ListRangeOk(buf, n)) {
             return false;
         }
-        void** elems = reinterpret_cast<void**>(buf);
-        for (int i = 0; i < n; i++) {
-            if (elems[i] != npc) {
-                continue;
-            }
-            for (int j = i; j + 1 < n; j++) {
-                elems[j] = elems[j + 1];
-            }
-            elems[n - 1] = nullptr;
-            *reinterpret_cast<int*>(static_cast<char*>(list) + kTrkListSizeOff) = n - 1;
-            return true;
-        }
-        return false;
+        /* v723: NetCollection<NPC>.Remove(T item) -- walks `guids`, removes the
+         * matching `elements` entry, and its OnValueRemoved handler shifts
+         * BOTH arrays.  Returns true only when the item was present. */
+        return reinterpret_cast<bool (*)(void*, void*)>(
+            g_base + kNetCollectionRemoveOff)(coll, npc);
     }
 
     /* Make `horse` live in `here`: pull it out of whatever location it still
@@ -20212,7 +22481,10 @@ namespace {
      *
      * So sweep on the Guid as well: anything that answers IsOurTractor but is
      * not the instance we are about to keep gets dropped. */
-    int RemoveOurCopiesFrom(void* loc, void* keep) {
+        int RemoveOurCopiesFrom(void* loc, void* keep) {
+        if (loc == nullptr) {
+            return 0;
+        }
         void* coll = *reinterpret_cast<void**>(static_cast<char*>(loc) + kTrkCharsOff);
         if (coll == nullptr || !Plausible(coll)) {
             return 0;
@@ -20230,13 +22502,13 @@ namespace {
             return 0;
         }
         void* buf = *reinterpret_cast<void**>(static_cast<char*>(store) + kTrkStoreBufOff);
-        if (!ListRangeOk(buf, n)) {      /* v557: the whole run must fit */
+        if (!ListRangeOk(buf, n)) {
             return 0;
         }
         void** elems = reinterpret_cast<void**>(buf);
-        int removed = 0;
-        /* Walk downwards so a shift never skips an entry. */
-        for (int i = n - 1; i >= 0; i--) {
+        void* doomed[8];
+        int dn = 0;
+        for (int i = 0; i < n && dn < 8; i++) {
             void* e = elems[i];
             if (e == nullptr || e == keep || !Plausible(e)) {
                 continue;
@@ -20244,15 +22516,16 @@ namespace {
             if (!IsOurTractor(e)) {
                 continue;
             }
-            for (int j = i; j + 1 < n; j++) {
-                elems[j] = elems[j + 1];
-            }
-            elems[n - 1] = nullptr;
-            n--;
-            ++removed;
+            doomed[dn++] = e;
         }
-        if (removed > 0) {
-            *reinterpret_cast<int*>(static_cast<char*>(list) + kTrkListSizeOff) = n;
+        /* v723: collect first, then remove through NetCollection.Remove so the
+         * guid array moves with the element list (the old code shifted the
+         * buffer by hand and desynchronised them). */
+        int removed = 0;
+        for (int i = 0; i < dn; i++) {
+            if (RemoveFromCharacters(loc, doomed[i])) {
+                ++removed;
+            }
         }
         return removed;
     }
@@ -20351,9 +22624,43 @@ namespace {
              * it once through Farmer.mount.  Leaving it in the list as well is
              * what made the animal page show it twice. */
             void* now = SafeCurrentLocation();
+            /* v694: inline size read (four pointer hops) instead of calling
+             * CharsSize() -- that helper is defined after the anonymous
+             * namespace closes, and declaring it up here names a second,
+             * distinct function.  Only the number is needed here; the full
+             * helper stays where it is for the per-frame report. */
+            int nBefore = -1;
+            (void)nBefore;
+            if (now != nullptr && Plausible(now) &&
+                RangeReadable(static_cast<char*>(now) + kTrkCharsOff, 8u)) {
+                void* coll = *reinterpret_cast<void**>(
+                    static_cast<char*>(now) + kTrkCharsOff);
+                if (coll != nullptr && Plausible(coll) &&
+                    RangeReadable(static_cast<char*>(coll) + kTrkCollListOff, 8u)) {
+                    void* list = *reinterpret_cast<void**>(
+                        static_cast<char*>(coll) + kTrkCollListOff);
+                    if (list != nullptr && Plausible(list) &&
+                        RangeReadable(static_cast<char*>(list) + kTrkListSizeOff, 4u)) {
+                        nBefore = *reinterpret_cast<int*>(
+                            static_cast<char*>(list) + kTrkListSizeOff);
+                    }
+                }
+            }
+            if (kDiagKeepHorseInList) {
+                /* v693: report only.  See kDiagKeepHorseInList -- the hand
+                 * rolled shrink here is the prime suspect for the freeze.
+                 * v694: also record it in the ring, because LOGF goes to the
+                 * SD card path that the overlay never reads back -- the v692
+                 * "did the removal even happen?" question could not be
+                 * answered from the export for exactly that reason. */
+                LOGF("v694: mount, horse left in characters");
+                return;
+            }
             if (now != nullptr && Plausible(now)) {
                 if (RemoveFromCharacters(now, horse)) {
                     LOGF("tractor: hidden after mount");
+                }
+                else {
                 }
             }
             return;
@@ -20445,17 +22752,14 @@ namespace {
     }
 
     bool AdoptTractor(void* here, void* horse) {
-        void* ref = *reinterpret_cast<void**>(
-            static_cast<char*>(horse) + kCharCurrentLocOff);
-        void* old = nullptr;
-        if (ref != nullptr && Plausible(ref)) {
-            old = *reinterpret_cast<void**>(static_cast<char*>(ref) + kNetValueOff2);
-        }
-        if (old != nullptr && old != here && Plausible(old)) {
-            if (RemoveFromCharacters(old, horse)) {
-                LOGF("tractor: moved out of the previous location");
-            }
-        }
+        /* v780: DO NOT trust horse.currentLocation here.  Across a Ginger
+         * Island warp the location the horse claims can already be unloaded;
+         * dereferencing it in RemoveFromCharacters (or handing it to the
+         * game's NetCollection.Remove) was the crash at 01795891040 -- the
+         * summon path TrySpawnTractor -> AdoptTractor died on a freed list.
+         * The full sweep below walks the LIVE Game1.locations list and removes
+         * the horse from every real location, which covers the old one too
+         * without ever following the stale pointer. */
         /* v283: sweep every location, not just the one it claims.  A stale
          * copy in some other list is exactly what made the animal page show
          * the tractor twice. */
@@ -20816,8 +23120,21 @@ namespace {
     static IslandCheckActionFn s_origIslandCheck[4] = {nullptr, nullptr,
                                                        nullptr, nullptr};
 
-    bool HookIslandCheckAction(void* self, long tileLoc, long r0, long r1,
-                               void* who) {
+    /* v792: one shared body, but FOUR distinct callback entry points, one per
+     * island map.  Each forwards to its OWN trampoline s_origIslandCheck[i].
+     *
+     * Before this, all four hooks used &HookIslandCheckAction and that body
+     * forwarded to s_origIslandCheck[0] -- the IslandLocation trampoline -- no
+     * matter which map was actually being clicked.  exl builds a separate
+     * trampoline per hook ADDRESS, and each one jumps back into its own
+     * function body at its own offset.  Calling IslandLocation's trampoline
+     * from IslandWest/North/South therefore jumps into the wrong body: those
+     * maps' checkAction overrides own the Birdie dialogue, the Qi walnut door,
+     * the shipping bin, the parrot perches, etc.  Skipping them is why the
+     * island NPCs stopped answering A while valley NPCs (which go through the
+     * correctly-forwarded base GameLocation.checkAction) kept working. */
+    bool IslandCheckActionBody(void* self, long tileLoc, long r0, long r1,
+                               void* who, int which) {
 
         HIT_NO_WORLD(islandcheckaction);
         if (kTractor && g_tractorOn != 0 && self != nullptr &&
@@ -20842,10 +23159,23 @@ namespace {
                 }
             }
         }
-        if (s_origIslandCheck[0] != nullptr) {
-            return s_origIslandCheck[0](self, tileLoc, r0, r1, who);
+        if (which >= 0 && which < 4 && s_origIslandCheck[which] != nullptr) {
+            return s_origIslandCheck[which](self, tileLoc, r0, r1, who);
         }
         return false;
+    }
+
+    bool HookIslandCheck0(void* s, long a, long b, long c, void* w) {
+        return IslandCheckActionBody(s, a, b, c, w, 0);
+    }
+    bool HookIslandCheck1(void* s, long a, long b, long c, void* w) {
+        return IslandCheckActionBody(s, a, b, c, w, 1);
+    }
+    bool HookIslandCheck2(void* s, long a, long b, long c, void* w) {
+        return IslandCheckActionBody(s, a, b, c, w, 2);
+    }
+    bool HookIslandCheck3(void* s, long a, long b, long c, void* w) {
+        return IslandCheckActionBody(s, a, b, c, w, 3);
     }
 
     /* ---- stage 2: area of effect while on the tractor ------------------
@@ -20876,14 +23206,37 @@ namespace {
      * so a plain C++ `(void*, Vec2, int, void*)` produces exactly that ABI:
      * the HFA takes the FP registers and the integers fill x0/x1/x2 in order.
      *
-     * Only raised while `who` is riding OUR horse (identified by HorseId), so
+     * Only forced while `who` is riding OUR horse (identified by HorseId), so
      * the player's own horse behaves like vanilla. */
     static void* (*s_origTilesAffected)(void*, Vec2, int, void*) = nullptr;
 
     void* HookTilesAffected(void* self, Vec2 tile, int power, void* who) {
 
         HIT_NO_WORLD(tilesaffected);
-        if (kTractor && power < kTractorPower) {
+        const int wantPower = TractorPower();
+        /* v788: the gate used to be `wantPower > 0 && power < wantPower`, i.e.
+         * "only ever raise power".  That made the 1x1 step a no-op and, worse,
+         * let an already-higher power win over the chosen step.
+         *
+         * Where the incoming power comes from -- Hoe::DoFunction 0x1B54870:
+         *
+         *     1b54958  ldr x8,  [x25, #960]   ; who(+0x3C0) -> the Tool in hand
+         *     1b54960  ldr w22, [x8,  #104]   ; power = Tool(+0x68), param w4 dropped
+         *     1b5499c  mov w1,  w22
+         *     1b549a8  bl  0x1b3cf40          ; tilesAffected(self, tile, power, who)
+         *
+         * so the argument WE pass into DoFunction is thrown away and the value
+         * is the tool's own (upgrade level).  With the old gate:
+         *   - step 0 asked for 0, the condition short-circuited, power stayed
+         *     1..4 -> Tool.tilesAffected takes its `power >= 1` path, which is
+         *     a line/ring extending along who.FacingDirection, i.e. off-centre.
+         *     That is the "1x1 keeps drifting" the user reported.
+         *   - step 1 asked for 3 but a tool already at 4 kept 4 (4 < 3 false).
+         *
+         * Now the range on our tractor is exactly the step that is selected.
+         * power 0 is meaningful: Tool.tilesAffected branches on `cmp w20, #1 /
+         * b.lt` and returns with only the centre tile, which is a real 1x1. */
+        if (kTractor && power != wantPower) {
             /* Two ways to be "on the tractor", because the tool does not fire
              * inside pressUseToolButton at all:
              *
@@ -20907,7 +23260,7 @@ namespace {
                 }
             }
             if (onTractor) {
-                power = kTractorPower;
+                power = wantPower;
             }
         }
         return s_origTilesAffected != nullptr
@@ -20942,6 +23295,33 @@ namespace {
      * This runs in the UPDATE path, not the draw path. */
     static int s_lastTileX = 0x7FFFFFFF;
     static int s_lastTileY = 0x7FFFFFFF;
+
+    /* v674: how many times the current tile has been struck, and the frame
+     * gate that spaces those strikes out.
+     *
+     * Until now a tile was acted on exactly once -- the frame the tractor
+     * rolled onto it -- and never again until the player left the tile.  That
+     * is correct for anything that answers in one hit (a rock, a weed, a patch
+     * of grass) but wrong for a target that takes several:
+     *
+     *   - a green-rain tree spawns with moss on it, and Tree.performToolAction
+     *     spends the first axe hit on the moss alone.  health does not move
+     *     until the second hit, so the tree looked like it was being ignored;
+     *   - the big green-rain grass tufts arrive with a high numberOfWeeds, and
+     *     one pass takes them down only part of the way.
+     *
+     * Standing still now keeps striking, up to kStrikesPerTile times, spaced
+     * kStrikeIntervalFrames apart so stamina and the swipe sound behave like
+     * separate swings.  Moving off the tile resets both counters.
+     *
+     * Only the per-tile tools repeat.  The hoe and the watering can build
+     * their own 3x3 work list and already finish the area in one call, and the
+     * scythe path force-clears grass on the first pass -- repeating either
+     * would just replay the sound (and, for the hoe, the stamina). */
+    constexpr int kStrikesPerTile = 4;
+    constexpr int kStrikeIntervalFrames = 10;
+    static int s_tileStrikes = 0;
+    static int s_strikeGate = 0;
 
     /* Which vtable slot is DoFunction?
      *
@@ -21050,8 +23430,8 @@ namespace {
         auto activeObject = reinterpret_cast<void* (*)(void*)>(g_base + kActiveObjectOff);
         auto reduce = reinterpret_cast<void (*)(void*)>(g_base + kReduceActiveItemOff);
         int placed = 0;
-        for (int dy = -kTractorRadius; dy <= kTractorRadius; ++dy) {
-            for (int dx = -kTractorRadius; dx <= kTractorRadius; ++dx) {
+        for (int dy = -TractorRadius(); dy <= TractorRadius(); ++dy) {
+            for (int dx = -TractorRadius(); dx <= TractorRadius(); ++dx) {
                 if (activeObject(pl) != item) {
                     LOGF("tractor: held item exhausted after %d", placed);
                     return;
@@ -21082,7 +23462,7 @@ namespace {
      *
      * Coordinates are PIXELS, like every other damageMonster caller: the game
      * itself builds a 64x64 rectangle around the player.  We build the 3x3 the
-     * tractor already uses (kTractorRadius), i.e. 192x192 starting one tile up
+     * tractor already uses (TractorRadius()), i.e. 192x192 starting one tile up
      * and to the left of the player's tile.
      *
      * Returns true when at least one monster was in range. */
@@ -21094,10 +23474,10 @@ namespace {
         }
         using DamageMonsterFn = bool (*)(void*, DamageRect, int, int, int, void*, int);
         auto damage = reinterpret_cast<DamageMonsterFn>(g_base + kDamageMonsterOff);
-        const int side = (kTractorRadius * 2 + 1) * 64;
+        const int side = (TractorRadius() * 2 + 1) * 64;
         DamageRect area{
-            (tx - kTractorRadius) * 64,
-            (ty - kTractorRadius) * 64,
+            (tx - TractorRadius()) * 64,
+            (ty - TractorRadius()) * 64,
             side,
             side,
         };
@@ -21456,8 +23836,8 @@ namespace {
             }
             const Rect4i r = reinterpret_cast<Rect4i (*)(void*)>(boxFn)(c);
             bool inside = false;
-            for (int dy = -kTractorRadius; dy <= kTractorRadius && !inside; ++dy) {
-                for (int dx = -kTractorRadius; dx <= kTractorRadius && !inside; ++dx) {
+            for (int dy = -TractorRadius(); dy <= TractorRadius() && !inside; ++dy) {
+                for (int dx = -TractorRadius(); dx <= TractorRadius() && !inside; ++dx) {
                     const int px = (tx + dx) * 64;
                     const int py = (ty + dy) * 64;
                     inside = r.x < px + 64 && px < r.x + r.w &&
@@ -21468,7 +23848,9 @@ namespace {
                 continue;
             }
             int idx = -1;
+            (void)idx;
             float hp = -1.0f;
+            (void)hp;
             if (RangeReadable(static_cast<char*>(c) + kClumpIndexOff, sizeof(void*))) {
                 void* ir = *reinterpret_cast<void**>(static_cast<char*>(c) + kClumpIndexOff);
                 if (ir != nullptr && Plausible(ir) &&
@@ -21516,6 +23898,7 @@ namespace {
             return;
         }
         int level = -1;
+        (void)level;
         if (RangeReadable(static_cast<char*>(tool) + 0xE0, sizeof(void*))) {
             void* lv = *reinterpret_cast<void**>(static_cast<char*>(tool) + 0xE0);
             if (lv != nullptr && Plausible(lv) &&
@@ -21534,8 +23917,8 @@ namespace {
             }
             const Rect4i r = reinterpret_cast<Rect4i (*)(void*)>(boxFn)(c);
             bool inside = false;
-            for (int dy = -kTractorRadius; dy <= kTractorRadius && !inside; ++dy) {
-                for (int dx = -kTractorRadius; dx <= kTractorRadius && !inside; ++dx) {
+            for (int dy = -TractorRadius(); dy <= TractorRadius() && !inside; ++dy) {
+                for (int dx = -TractorRadius(); dx <= TractorRadius() && !inside; ++dx) {
                     const int px = (tx + dx) * 64;
                     const int py = (ty + dy) * 64;
                     inside = r.x < px + 64 && px < r.x + r.w &&
@@ -21546,7 +23929,9 @@ namespace {
                 continue;
             }
             int idx = -1;
+            (void)idx;
             float hp = -1.0f;
+            (void)hp;
             if (RangeReadable(static_cast<char*>(c) + kClumpIndexOff, sizeof(void*))) {
                 void* ir = *reinterpret_cast<void**>(static_cast<char*>(c) + kClumpIndexOff);
                 if (ir != nullptr && Plausible(ir) &&
@@ -21838,8 +24223,8 @@ namespace {
             const Rect4i r = reinterpret_cast<Rect4i (*)(void*)>(
                 g_base + kBushBoxOff)(b);
             bool inside = false;
-            for (int dy = -kTractorRadius; dy <= kTractorRadius && !inside; ++dy) {
-                for (int dx = -kTractorRadius; dx <= kTractorRadius && !inside; ++dx) {
+            for (int dy = -TractorRadius(); dy <= TractorRadius() && !inside; ++dy) {
+                for (int dx = -TractorRadius(); dx <= TractorRadius() && !inside; ++dx) {
                     const int px = (tx + dx) * tileSize;
                     const int py = (ty + dy) * tileSize;
                     inside = r.x < px + tileSize && px < r.x + r.w &&
@@ -21893,7 +24278,7 @@ namespace {
         const int need = mature - age;
         if (need >= 1 && need <= 99) {
             s_cropDays = need;
-            s_cropFlags |= 0x200u;      /* 还需 N 天 */
+            s_cropFlags |= 0x200u;      /* 还需 N ??*/
             return;
         }
         /* Mature but not producing: a tea bush re-arms at the next day start,
@@ -22572,21 +24957,78 @@ namespace {
         }
         mark(4);
         const Vec2 tile = reinterpret_cast<Vec2 (*)(void*)>(g_base + kGetTileBodyOff)(pl);
-        const int tx = static_cast<int>(tile.x);
-        const int ty = static_cast<int>(tile.y);
-        if (tx == s_lastTileX && ty == s_lastTileY) {
-            return;                                  /* standing still */
+        const int rawX = static_cast<int>(tile.x);
+        const int rawY = static_cast<int>(tile.y);
+        /* v674: a tile can be struck more than once -- see kStrikesPerTile.
+         * `isRepeat` tells the tool branches below that this is a second or
+         * third pass over the tile we are already standing on. */
+        const bool sameTile = (rawX == s_lastTileX && rawY == s_lastTileY);
+        bool isRepeat = false;
+        if (sameTile) {
+            if (s_tileStrikes >= kStrikesPerTile) {
+                if (s_strikeGate > 0) {
+                    --s_strikeGate;
+                }
+                return;                              /* this tile is finished */
+            }
+            if (s_strikeGate > 0) {
+                --s_strikeGate;
+                return;                              /* not due yet */
+            }
+            ++s_tileStrikes;
+            s_strikeGate = kStrikeIntervalFrames;
+            isRepeat = true;
+        }
+        else {
+            s_tileStrikes = 1;
+            s_strikeGate = kStrikeIntervalFrames;
         }
         mark(5);
         const bool armed = (s_lastTileX != 0x7FFFFFFF);
-        s_lastTileX = tx;
-        s_lastTileY = ty;
+        s_lastTileX = rawX;
+        s_lastTileY = rawY;
         if (!armed) {
             return;                                  /* first sample after mounting */
         }
+        /* v789: THE WORKED TILE IS THE ONE THE PLAYER FACES, NOT THE ONE THEY
+         * STAND ON.
+         *
+         * Vanilla resolves a swing against the cursor tile, and with a gamepad
+         * that cursor sits one tile in front of the player (`who.lastClick`
+         * feeds Farmer.useTool -> DoFunction).  This function used to pass the
+         * player's own tile -- fine for the 3x3 steps, which reach the tile in
+         * front anyway, but wrong for two cases the user hit:
+         *
+         *   - step 0 / radius 0: the only tile touched was the one underfoot,
+         *     so a pickaxe could never reach the rock in front (a rock is solid,
+         *     the tractor stops BEFORE it, so its tile is never ours), and the
+         *     hoe looked "off by one" to the side.
+         *   - the axe/pickaxe/hoe pass all worked one tile short of where the
+         *     player was aiming.
+         *
+         * `tx`/`ty` from here on is the faced tile.  The movement gate above
+         * deliberately keeps using rawX/rawY: "did I cross into a new tile" is
+         * a property of where the tractor stands, not of where it looks, and
+         * turning on the spot would otherwise re-strike the same tile.
+         *
+         * FacingDirection is the NetInt at Farmer+0x70: 0 up, 1 right, 2 down,
+         * 3 left.  Anything unreadable falls back to "down", which is the same
+         * default the probe code uses. */
+        int face = 2;
+        if (!NetIntAt(pl, kCharFacingOff, &face)) {
+            face = 2;
+        }
+        int tx = rawX;
+        int ty = rawY;
+        switch (face) {
+        case 0: --ty; break;                         /* up */
+        case 1: ++tx; break;                         /* right */
+        case 3: --tx; break;                         /* left */
+        default: ++ty; break;                        /* down */
+        }
         mark(6);
         if (heldTool == nullptr) {
-            /* v312: the 播种施肥 row.  Off means the seed stays in hand. */
+            /* v312: the ?施肥 row.  Off means the seed stays in hand. */
             if (g_rowOn[kRowPlant] != 0) {
                 PlaceHeldItemPerTile(pl, heldObject, tx, ty);
             }
@@ -22713,6 +25155,44 @@ namespace {
         if (toolRow >= 0 && g_rowOn[toolRow] == 0) {
             return;                       /* that row is off: do nothing */
         }
+        /* v787: "no row at all" has to mean DO NOTHING TOO.
+         *
+         * It used to mean the opposite -- toolRow stayed -1 for a tool we have
+         * never handled and the code fell straight through to the DoFunction
+         * call at the bottom, so the mod pressed that unknown tool on every
+         * tile it drove over.
+         *
+         * StardewValley.Tools.Wand (the return-home wand) is the one that bit:
+         * FindDoFunction resolves a slot by INDEX once calibrated, so any Tool
+         * subclass hands back its own DoFunction -- the wand's body simply is
+         * not one of the six we know, so it matches no family and got used.
+         * One warp per tile, i.e. the endless "auto use the wand again" the
+         * user saw the moment they rode with it in hand.  Invisible before
+         * v786 because the first warp crashed on the null lastUser.
+         *
+         * Every tool we do drive with -- hoe, watering can, axe, pickaxe, milk
+         * pail, shears, scythe, sword -- has a row, so this changes nothing
+         * for them.  What it removes is: the wand, the fishing rod (which used
+         * to be cast at every tile), the pan, and anything else we have never
+         * written a family for. */
+        if (toolRow < 0) {
+            return;
+        }
+        /* v674: repeats are for the tools that act on ONE tile at a time --
+         * axe and pickaxe.  The hoe and the watering can widen themselves to
+         * 3x3 and finish the area on the first call, and every melee path
+         * (scythe cutting, sword damage) either force-clears the tile or
+         * sweeps an area, so a second pass would only replay the sound. */
+        if (isRepeat && (buildsOwnArea || meleeTool)) {
+            return;
+        }
+        /* v675: one short line per tile, so a hang has a last known move.
+         * ~25 B at walking speed (~7 tiles/s) is ~175 B/s, far inside the
+         * 3 KiB/s budget; the token bucket drops them before they can ever
+         * crowd out an event line. */
+        if (toolRow >= 0) {
+            LOGL("tr t=%d,%d row=%d rep=%d", tx, ty, toolRow, isRepeat ? 1 : 0);
+        }
         /* v290: auto-attack.  `meleeTool` means "no DoFunction of its own",
          * which for a Tool means MeleeWeapon -- sword, club, dagger or scythe.
          * The tile path below cannot hurt a monster (it ends up in
@@ -22733,7 +25213,7 @@ namespace {
             }
         }
         else if (meleeTool) {
-            /* v312: the 打怪 row was checked above. */
+            /* v312: the 打??row was checked above. */
             DamageMonstersAround(here, pl, tx, ty);
         }
         /* v299: MILK PAIL / SHEARS need beginUsing() first.
@@ -22767,7 +25247,7 @@ namespace {
                 begin = reinterpret_cast<void*>(g_base + kShearsBeginOff);
             }
             if (begin != nullptr) {
-                /* v312: the 挤奶剪毛 row was checked above. */
+                /* v312: the 挤奶副? row was checked above. */
                 reinterpret_cast<bool (*)(void*, void*, int, int, void*)>(begin)(
                     tool, here, 0, 0, pl);
                 if (s_milkBegin < 255u) {
@@ -22870,8 +25350,8 @@ namespace {
                         g_base + kObjectIsWeedsOff);
                     void* objectPta =
                         reinterpret_cast<void*>(g_base + kObjectPTAOff);
-                    for (int dy = -kTractorRadius; dy <= kTractorRadius; ++dy) {
-                        for (int dx = -kTractorRadius; dx <= kTractorRadius; ++dx) {
+                    for (int dy = -TractorRadius(); dy <= TractorRadius(); ++dy) {
+                        for (int dx = -TractorRadius(); dx <= TractorRadius(); ++dx) {
                             const Vec2 key{static_cast<float>(tx + dx),
                                            static_cast<float>(ty + dy)};
                             void* obj = nullptr;
@@ -22994,8 +25474,8 @@ namespace {
                         }
                     }
                 }
-                for (int dy = -kTractorRadius; dy <= kTractorRadius; ++dy) {
-                    for (int dx = -kTractorRadius; dx <= kTractorRadius; ++dx) {
+                for (int dy = -TractorRadius(); dy <= TractorRadius(); ++dy) {
+                    for (int dx = -TractorRadius(); dx <= TractorRadius(); ++dx) {
                         const Vec2 key{static_cast<float>(tx + dx),
                                        static_cast<float>(ty + dy)};
                         void* raw = nullptr;
@@ -23023,7 +25503,9 @@ namespace {
                         if (s_v484Seen < 12u) {
                             ++s_v484Seen;
                             void* u110 = VSlot(tf, kTfUseActionSlotOff);
+                            (void)u110;
                             void* u120 = VSlot(tf, kTfToolActionSlotOff);
+                            (void)u120;
                             LOGF("v484 tf t=%d,%d du=%d dg=%d crop=%d",
                                  tx + dx, ty + dy,
                                  static_cast<int>(
@@ -23397,8 +25879,10 @@ namespace {
                 }
                 LogClumpHealth(here, tx, ty, "pre");
                 bool first = true;
-                for (int dy = -kTractorRadius; dy <= kTractorRadius; ++dy) {
-                    for (int dx = -kTractorRadius; dx <= kTractorRadius; ++dx) {
+                /* v775: axe/pickaxe use the same live work range as every
+                 * other tool; the old centre-only diagnostic was removed. */
+                for (int dy = -TractorRadius(); dy <= TractorRadius(); ++dy) {
+                    for (int dx = -TractorRadius(); dx <= TractorRadius(); ++dx) {
                         /* v482: mine drops are Objects with IsSpawnedObject --
                          * a pickaxe swing does not pick those up, the action
                          * button does.  Take them before the swing, so the
@@ -23769,64 +26253,42 @@ namespace {
      * holds every session slot, and each attempt repeats only the step that
      * failed (sdlog keeps g_fs_ready). */
     void EnsureSettings() {
+        /* S0：世界存活且稳定之后的完整探针??         *
+         * 放在这里而不昈?处，昛?为这条路径天然满足三丝?件：叜? world
+         * alive 时执行?已经过了菜??gates、并且在主线程上??00 帧（??10 s??         * 昺??存档挂载的余量??sdlog 在硬件上就是在这里开 fs ?早了冻的机??         *
+         * 跑完?次就再也不进：探针本躏?写一世?件，之后不再持有任何会话??*/
+        {
+            static unsigned s_s0Frames = 0;
+            if (s_s0Frames <= 600u) {
+                s_s0Frames++;
+                if (s_s0Frames == 600u) {
+                    /* v668: 叵?线程，立刻返回??                     *
+                     * v667 在这里同步跑完三条??路径，结果整局游戏冻???                     * hbmenu 也进不去。探针是诊断工具，不昊?能，它没有资
+                     * 格把机器拖下??—???以真正的动作全部搿? worker，主
+                     * 线程这一行之后的代码?行都不变??                     *
+                     * 结?不再??SD 卡（游戏进程里开 fs 会冻机，v645/v646
+                     * 的结论），只??RAM ring + HUD ??"S0 st=" 那一行??*/
+                    /* v670：S0 已?过（A-OK），换成 S1a —??把同???                     * svcCreateCodeMemory 链放大到 16 MiB 并持??30 秒，
+                     * 验证 mono arena ?要的「一??16 MiB + 长期持有 +
+                     * 反???执?」?仍然只起线程立刻返回??*/
+                    /* v721: probe worker DISABLED.  s1a_probe_start() spawns
+                     * a bare svcCreateThread at priority 0x3B; it is the only
+                     * other writer of the ringlog and can be preempted while
+                     * holding g_ringLock.  The v720 hardware log stops in
+                     * isCollidingWithWarp right after the 14th xg/xr pair --
+                     * i.e. the next ringlog::Append never returns.  A 1 us
+                     * sleep is not enough to hand the core to a 0x3B thread,
+                     * so the lock is never released.  With no worker there is
+                     * no contention at all. */
+                    (void)kBuildNo;
+                }
+            }
+        }
         /* v648: NEVER touch fs.  Step() is what calls smInitialize /
          * fsInitialize / fsOpenSdCardFileSystem, and holding (or cycling)
          * those sessions is the root of both the applet-switch hang and the
          * flash-exit.  The RAM ring needs no setup beyond exl_main's Init(). */
         return;
-        if (kNoLog) {
-            return;
-        }
-        /* v647: the channel is a one-way door.  Without this check Step()
-         * would run again after Shutdown() and cycle sm:/fsp-srv sessions --
-         * the behaviour that preceded the flash-exit. */
-        if (sdlog::ShutdownDone()) {
-            return;
-        }
-        if (sdlog::IsOpen()) {
-            return;
-        }
-        /* SDLOG-2/3: do not touch fs at all during the first ten seconds.
-         * SDLOG-1 opened the store on the very first Update tick, which on the
-         * loading screen means "while the game is itself mounting the save" --
-         * the worst possible moment, and the reason a console froze there. */
-        /* v646: repeat the warm-up for every world.  s_logFrame only ever
-         * counted the first 600 frames of the process; after Shutdown() a new
-         * world would otherwise open fs immediately, while the game is still
-         * mounting that save -- SDLOG-1's exact hang. */
-        if (s_stFrame < g_logWarmup + 600u) {
-            return;
-        }
-        /* SDLOG-3/4: one blocking fs call per frame, on this thread.
-         *
-         * SDLOG-2 moved the same calls to a worker thread so the picture could
-         * not freeze; the worker had no IPC buffer of its own (armGetTls() is
-         * TPIDRRO_EL0, per-thread and kernel-owned), so it wrote into the
-         * game's cmif buffer and the title crashed a few seconds in.  Steps
-         * instead, and every step leaves a marker file on the SD card whose
-         * name carries its result code -- the on-screen readout turned out to
-         * be dead code, so the card is the only honest channel. */
-        sdlog::Step();
-        /* v569: a log has to name the build that wrote it.  Until now the number
-         * lived only on the diagnostic panel, so answering "which build is this
-         * log from" required a photograph of the screen -- and v567 hid that
-         * panel inside the mines, which made it worse.  One line per session,
-         * written the first time the channel opens. */
-        /* v646: one banner per world section, so a log that spans several
-         * saves still says which build wrote each part. */
-        static unsigned s_bannerEpoch = ~0u;
-        if (s_bannerEpoch != g_logEpoch && sdlog::IsOpen()) {
-            s_bannerEpoch = g_logEpoch;
-            /* v638: the startup patches are the only thing of ours that runs
-             * before this line can be written, so their result is reported
-             * here instead of where they run. */
-            LOGF("sdv_native build %d patch: naming=%s ok=%d fail=%d",
-                 kBuildNo,
-                 (s_patchNaming == 1)
-                     ? "applied"
-                     : ((s_patchNaming == 0) ? "REFUSED" : "notrun"),
-                 s_patchOk, s_patchFail);
-        }
     }
 
     /* Defined further down with the rest of the HUD.  Declared here because
@@ -23871,6 +26333,7 @@ namespace {
         const int hold = *holdCell;
         if (hold != s_dbgHold) {
             const int show = *showCell;
+            (void)show;
             if (hold == 0) {
                 LOGF("dbg: R3 released (show=%d)", show);
             }
@@ -23988,12 +26451,9 @@ namespace {
      * tests it from hooks defined far above this point. */
 
     void StMark(const char* tag) {
-        if (kStageTrace && !kNoLog) {
-            /* v620: LineForce -- the bucket's silent drops once made the last
-             * mark point at the wrong function.  Marks must never drop. */
-            sdlog::LineForce("st %s f=%u", tag, s_stFrame);
-        }
+        (void)tag;
     }
+
 
     /* v614: is the world actually running?
      *
@@ -24036,6 +26496,584 @@ namespace {
         }
         void* menuNow = *reinterpret_cast<void**>(g_base + kGame1MenuOff);
         return GameWorldRunning(menuNow);
+    }
+
+    /* ===== v662: NPC name as ASCII =====
+     *
+     * Same field chain the crop-table lambda uses (the one at the top of this
+     * file, `nameAscii`):
+     *     npc     + 0xA8 -> netName (NetString)
+     *     netName + 0x68 -> string  (System.String)
+     *     string  + 0x10 -> length  (int)
+     *     string  + 0x14 -> UTF-16 data
+     *
+     * Returns the ASCII length, or 0 when any link is unreadable or the name
+     * is not plain ASCII.  Read-only: it never writes to the object. */
+    int NpcNameAscii(void* npc, char* out, int cap) {
+        if (out == nullptr || cap < 2) {
+            return 0;
+        }
+        out[0] = '\0';
+        if (npc == nullptr || !Plausible(npc) || !RangeReadable(npc, 0xB0u)) {
+            return 0;
+        }
+        void* netName = *reinterpret_cast<void**>(static_cast<char*>(npc) + 0xA8);
+        if (netName == nullptr || !Plausible(netName) ||
+            !RangeReadable(netName, 0x70u)) {
+            return 0;
+        }
+        void* name = *reinterpret_cast<void**>(static_cast<char*>(netName) + 0x68);
+        if (name == nullptr || !Plausible(name) || !RangeReadable(name, 0x18u)) {
+            return 0;
+        }
+        char* sb = static_cast<char*>(name);
+        const int len = *reinterpret_cast<int*>(sb + 0x10);
+        if (len < 1 || len > 64 ||
+            !RangeReadable(sb + 0x14, static_cast<size_t>(len) * 2u)) {
+            return 0;
+        }
+        const unsigned short* chars =
+            reinterpret_cast<const unsigned short*>(sb + 0x14);
+        int k = 0;
+        for (; k < len && k < cap - 1; k++) {
+            const unsigned c = chars[k];
+            if (c == 0 || c > 0x7Eu) {
+                break;
+            }
+            out[k] = static_cast<char>(c);
+        }
+        out[k] = '\0';
+        return k;
+    }
+
+    bool SameAscii(const char* a, const char* b) {
+        int i = 0;
+        for (; a[i] != '\0' && b[i] != '\0'; i++) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return a[i] == '\0' && b[i] == '\0';
+    }
+
+    /* Cheap size probe for the per-frame duplicate watch: four pointer hops
+     * and one int read, no game call.  Used to notice "the list grew" in the
+     * frame it happens instead of polling on a timer. */
+    bool CharsSize(void* loc, int* out) {
+        if (loc == nullptr || out == nullptr || !Plausible(loc)) {
+            return false;
+        }
+        if (!RangeReadable(static_cast<char*>(loc) + kTrkCharsOff, 8u)) {
+            return false;
+        }
+        void* coll = *reinterpret_cast<void**>(static_cast<char*>(loc) + kTrkCharsOff);
+        if (coll == nullptr || !Plausible(coll) ||
+            !RangeReadable(static_cast<char*>(coll) + kTrkCollListOff, 8u)) {
+            return false;
+        }
+        void* list = *reinterpret_cast<void**>(static_cast<char*>(coll) + kTrkCollListOff);
+        if (list == nullptr || !Plausible(list) ||
+            !RangeReadable(static_cast<char*>(list) + kTrkListSizeOff, 4u)) {
+            return false;
+        }
+        *out = *reinterpret_cast<int*>(static_cast<char*>(list) + kTrkListSizeOff);
+        return true;
+    }
+
+    /* v694: the element buffer behind CharsSize().  Needed because the whole
+     * question this build asks is "who is the one character in the farm list
+     * while we are riding?" -- a count alone cannot tell the tractor from a
+     * pet, and getting that wrong would send the next bisect in the wrong
+     * direction.  Same four hops as CharsSize, no game call. */
+    void* CharsElems(void* loc, int* countOut) {
+        if (loc == nullptr || !Plausible(loc)) {
+            return nullptr;
+        }
+        if (!RangeReadable(static_cast<char*>(loc) + kTrkCharsOff, 8u)) {
+            return nullptr;
+        }
+        void* coll = *reinterpret_cast<void**>(static_cast<char*>(loc) + kTrkCharsOff);
+        if (coll == nullptr || !Plausible(coll) ||
+            !RangeReadable(static_cast<char*>(coll) + kTrkCollListOff, 8u)) {
+            return nullptr;
+        }
+        void* list = *reinterpret_cast<void**>(static_cast<char*>(coll) + kTrkCollListOff);
+        if (list == nullptr || !Plausible(list) ||
+            !RangeReadable(static_cast<char*>(list) + kTrkListStoreOff, 8u) ||
+            !RangeReadable(static_cast<char*>(list) + kTrkListSizeOff, 4u)) {
+            return nullptr;
+        }
+        const int n = *reinterpret_cast<int*>(static_cast<char*>(list) + kTrkListSizeOff);
+        if (n < 0 || n > 512) {
+            return nullptr;
+        }
+        if (countOut != nullptr) {
+            *countOut = n;
+        }
+        if (n == 0) {
+            return nullptr;
+        }
+        void* store = *reinterpret_cast<void**>(static_cast<char*>(list) + kTrkListStoreOff);
+        if (store == nullptr || !Plausible(store) ||
+            !RangeReadable(static_cast<char*>(store) + kTrkStoreBufOff, 8u)) {
+            return nullptr;
+        }
+        void* buf = *reinterpret_cast<void**>(static_cast<char*>(store) + kTrkStoreBufOff);
+        if (buf == nullptr || !ListRangeOk(buf, n)) {
+            return nullptr;
+        }
+        return buf;
+    }
+
+    /* ===== v662: duplicate-villager sweep =====
+     *
+     * What v661 proved
+     * ----------------
+     * The reported duplicates are INDEPENDENT objects, not one object added
+     * twice: the Trailer probe printed six distinct addresses for six entries,
+     * and no `SAME POINTER` line ever appeared in a whole session.  That rules
+     * out removal by pointer -- `List.Contains` is a reference comparison, so
+     * it can never match the copy -- and it is also why the game's own
+     * `warpCharacter` guard (`if (!targetLocation.characters.Contains(...))`)
+     * lets the copy through.
+     *
+     * The one place the base game creates a second copy is
+     * `Game1.AddCharacterIfNecessary`, which does `new NPC(...)` when
+     * `getCharacterFromName(id)` says the villager is absent.  Its check and
+     * the `fixProblems` cleanup use different predicates, so a temporary
+     * "cannot see it" turns into a permanent extra body.
+     *
+     * What this does
+     * --------------
+     * Inside one location's characters list, keep the first entry for each
+     * known villager name and delete the rest.  Only names in npccrop's table
+     * are eligible; monsters ("Green Slime" x3 in a mine room), player-named
+     * children and horses all fail that whitelist and are never touched.
+     *
+     * Returns how many entries were removed. */
+    int DedupeCharacters(void* loc, bool doRemove) {
+        if (loc == nullptr || !Plausible(loc) ||
+            !RangeReadable(static_cast<char*>(loc) + kTrkCharsOff, 8u)) {
+            return 0;
+        }
+        void* coll = *reinterpret_cast<void**>(static_cast<char*>(loc) + kTrkCharsOff);
+        if (coll == nullptr || !Plausible(coll) ||
+            !RangeReadable(static_cast<char*>(coll) + kTrkCollListOff, 8u)) {
+            return 0;
+        }
+        void* list = *reinterpret_cast<void**>(static_cast<char*>(coll) + kTrkCollListOff);
+        if (list == nullptr || !Plausible(list) ||
+            !RangeReadable(static_cast<char*>(list) + kTrkListStoreOff, 8u)) {
+            return 0;
+        }
+        void* store = *reinterpret_cast<void**>(static_cast<char*>(list) + kTrkListStoreOff);
+        if (store == nullptr || !Plausible(store)) {
+            return 0;
+        }
+        const int n = *reinterpret_cast<int*>(static_cast<char*>(list) + kTrkListSizeOff);
+        if (n < 2 || n > 64) {
+            return 0;                   /* nothing to dedupe, or not our list */
+        }
+        void* buf = *reinterpret_cast<void**>(static_cast<char*>(store) + kTrkStoreBufOff);
+        if (buf == nullptr || !ListRangeOk(buf, n)) {
+            return 0;
+        }
+        void** elems = reinterpret_cast<void**>(buf);
+
+        /* Collect first, delete after.  RemoveFromCharacters shifts the buffer
+         * left and shrinks size, so deleting inside the index walk would skip
+         * the entry that slides into the current slot. */
+        void* doomed[16];
+        char doomedName[16][32];
+        (void)doomedName;
+        int nd = 0;
+        for (int i = 1; i < n && nd < 16; i++) {
+            char ni[32];
+            const int nil = NpcNameAscii(elems[i], ni, static_cast<int>(sizeof(ni)));
+            if (nil <= 0) {
+                continue;
+            }
+            if (!npccrop::Contains(ni)) {
+                continue;               /* not a known villager */
+            }
+            for (int j = 0; j < i; j++) {
+                char nj[32];
+                if (NpcNameAscii(elems[j], nj, static_cast<int>(sizeof(nj))) <= 0) {
+                    continue;
+                }
+                if (SameAscii(ni, nj)) {
+                    doomed[nd] = elems[i];
+                    for (int c = 0; c <= nil && c < 32; c++) {
+                        doomedName[nd][c] = ni[c];
+                    }
+                    ++nd;
+                    break;
+                }
+            }
+        }
+        if (nd == 0) {
+            return 0;
+        }
+
+        /* v665: remove ONE entry per call, not all of them at once.
+         *
+         * v663 deleted every duplicate inside a single frame and the console
+         * hung ~13 s later (logd: "game gone", zero erpt -> hung main thread,
+         * not a fault).  A dry run in v664 proved only that the removal is the
+         * difference, not which part of it hurts.  Since the v665 RS clamp is a
+         * separate, provable cause of a freeze in the same session, the honest
+         * position is: the removal is unproven, so it gets the smallest
+         * possible net.
+         *
+         * One entry per frame, after a one-frame settle in the caller, means a
+         * copy is gone ~32 ms after it appears -- invisible to the player --
+         * while no single frame ever does more than one shift-and-shrink of
+         * the list.  The counter is logged per victim so the next freeze can
+         * be narrowed to the exact name that was removed.
+         *
+         * Never reached while a menu is open: the caller sits past the
+         * stand-down gate, and a live dialogue box IS an activeClickableMenu,
+         * so the NPC you are talking to can never be the one removed here. */
+        if (!doRemove) {
+            for (int i = 0; i < nd; i++) {
+                LOGF("dedupe[dry]: would remove '%s' %p", doomedName[i], doomed[i]);
+            }
+            return 0;
+        }
+        if (!RemoveFromCharacters(loc, doomed[0])) {
+            LOGF("dedupe: remove failed '%s' %p", doomedName[0], doomed[0]);
+            return 0;
+        }
+        LOGF("dedupe: removed '%s' %p (%d duplicate(s) pending)", doomedName[0],
+             doomed[0], nd - 1);
+        return 1;
+    }
+
+    /* ===== v666: villager census -- catches the BIRTH of a copy =====
+     *
+     * Why a per-location check is not enough
+     * --------------------------------------
+     * The v664 session settled the reading half and exposed the limit of the
+     * other half: every duplicate it printed was ALREADY in the save (Trailer:
+     * Penny x3 / Pam x3 at the first step inside, Farm: Robin x2 at the first
+     * step outside, SeedShop: Caroline+Abigail at the first step in), and no
+     * count grew in 389 s of play.  On a save that is already dirty, "two
+     * entries share a name" cannot say which one is the copy, so a new one is
+     * indistinguishable from an old one -- and asking the user to produce a
+     * clean save first is asking them to do our experiment for us.
+     *
+     * Counting inside one location does not settle it either: a copy that
+     * WALKS IN raises that location's duplicate count exactly like a copy that
+     * was just created.  (That is why "Town has Emily x2" in v664 turned out to
+     * be the three HaleyHouse Emilys arriving together.)
+     *
+     * The total does settle it
+     * ------------------------
+     * A villager moving between locations changes no total.  A villager being
+     * duplicated raises one name's total by one, wherever it happens and
+     * whoever did it.  So walk `Game1.locations` -- the same walk
+     * `FindBirthdayNpc` already does once a day -- count the entries per known
+     * villager name, and log only what went UP:
+     *
+     *     census: baseline 28 location(s), 41 villager(s)
+     *     census: 'Penny' 3 -> 4  <== new copy
+     *
+     * The first census is the baseline.  `0 -> 1` is deliberately ignored: that
+     * is a villager being instantiated in a location we had not looked at yet,
+     * not a copy.  Only `prev >= 1` counts, i.e. the name already existed and
+     * there is now one MORE of it.
+     *
+     * Read-only, ~56 name reads every 600 frames (~10 s), never from the draw
+     * pass, never while a menu is open (the caller sits past the stand-down
+     * gate).  It needs no clean save, which is the whole point. */
+    constexpr int kCensusMax = 48;
+    static char g_censusName[2][kCensusMax][24];
+    static int  g_censusCount[2][kCensusMax];
+    static int  g_censusN[2] = {0, 0};
+    static int  g_censusCur = 0;
+    static bool g_censusInit = false;
+
+    void CensusVillagers() {
+        /* v667: begin/end marks.  The v666 freeze landed within ~9 frames of a
+         * census tick, so "did it die inside the census?" has to be answerable
+         * from the tail of the log: a `census: begin` with no matching
+         * `census: end` is the census hanging, and anything else is not. */
+        LOGF("census: begin f=%u", s_stFrame);
+        auto getLocations = reinterpret_cast<GetLocationsFn>(
+            g_base + kGetLocationsOff);
+        void* locList = getLocations();
+        if (locList == nullptr) {
+            return;
+        }
+        void** locs = nullptr;
+        int locN = 0;
+        if (!ReadListRaw(locList, &locs, &locN) || locs == nullptr ||
+            locN <= 0 || locN > 512) {
+            return;
+        }
+
+        const int w = g_censusCur ^ 1;
+        int wn = 0;
+        int total = 0;
+        for (int i = 0; i < locN; i++) {
+            void* loc = locs[i];
+            if (loc == nullptr || !Plausible(loc) || !RangeReadable(loc, 0xB8u)) {
+                continue;
+            }
+            void* collection = *reinterpret_cast<void**>(
+                reinterpret_cast<unsigned char*>(loc) + kTrkCharsOff);
+            if (collection == nullptr || !Plausible(collection)) {
+                continue;
+            }
+            void* inner = *reinterpret_cast<void**>(
+                reinterpret_cast<unsigned char*>(collection) + kTrkCollListOff);
+            void** npcs = nullptr;
+            int n = 0;
+            if (!ReadListRaw(inner, &npcs, &n) || npcs == nullptr) {
+                continue;
+            }
+            for (int j = 0; j < n; j++) {
+                char nm[24];
+                if (NpcNameAscii(npcs[j], nm, static_cast<int>(sizeof(nm))) <= 0) {
+                    continue;
+                }
+                if (!npccrop::Contains(nm)) {
+                    continue;               /* monsters, horses, children */
+                }
+                int k = 0;
+                for (; k < wn; k++) {
+                    if (SameAscii(g_censusName[w][k], nm)) {
+                        ++g_censusCount[w][k];
+                        break;
+                    }
+                }
+                if (k == wn && wn < kCensusMax) {
+                    for (int c = 0; c < 24; c++) {
+                        g_censusName[w][wn][c] = nm[c];
+                    }
+                    g_censusCount[w][wn] = 1;
+                    ++wn;
+                }
+                ++total;
+            }
+        }
+        g_censusN[w] = wn;
+
+        if (!g_censusInit) {
+            g_censusInit = true;
+            g_censusCur = w;
+            LOGF("census: baseline %d location(s), %d villager(s)", locN, total);
+            LOGF("census: end f=%u", s_stFrame);
+            return;
+        }
+
+        for (int k = 0; k < wn; k++) {
+            int prev = 0;
+            for (int m = 0; m < g_censusN[g_censusCur]; m++) {
+                if (SameAscii(g_censusName[g_censusCur][m], g_censusName[w][k])) {
+                    prev = g_censusCount[g_censusCur][m];
+                    break;
+                }
+            }
+            if (prev >= 1 && g_censusCount[w][k] > prev) {
+                LOGF("census: '%s' %d -> %d  <== new copy",
+                     g_censusName[w][k], prev, g_censusCount[w][k]);
+            }
+        }
+        g_censusCur = w;
+        LOGF("census: end f=%u", s_stFrame);
+    }
+
+    /* ===== v661: duplicate-NPC probe (read-only) =====
+     *
+     * Why this exists
+     * ---------------
+     * The reported "NPC doubles" are real entries in a location's characters
+     * list -- the player's save has Penny three times in Trailer, same id,
+     * same tile, adjacent in the list.  Every path that writes characters is
+     * guarded (warpCharacter checks Contains, AddNPCs checks
+     * getCharacterFromName, addCharacter has no check of its own but all of
+     * its callers do), so reading the source cannot name the write that
+     * produced the copy.
+     *
+     * This probe makes the game say it instead.  Once a second, for the
+     * current location only, it prints the list as a sequence of pointers:
+     *
+     *     same pointer twice -> the SAME object was Added twice; the list
+     *                           holds two references to one NPC
+     *     different pointers -> two independent NPC objects; the
+     *                           reference-based Contains check could not
+     *                           have caught it, and removing by identity
+     *                           would never work
+     *
+     * The two cases need different fixes, and only the log can tell them
+     * apart.  This reads size and buffer and compares pointers: it never
+     * writes, never calls a game function on the list, never removes
+     * anything.  Log volume is bounded -- one block per location change plus
+     * one whenever the count changes. */
+    void ProbeCharacters(void* loc) {
+        static void* s_probeLoc = nullptr;
+        static int   s_probeN = -1;
+        static int   s_probeFrame = 0;
+
+        if (loc == nullptr) {
+            return;
+        }
+        if (loc != s_probeLoc) {
+            s_probeLoc = loc;
+            s_probeN = -1;
+            s_probeFrame = 0;
+            return;                     /* read it on the next tick of the clock */
+        }
+        if (++s_probeFrame < 60) {      /* ~1 s */
+            return;
+        }
+        s_probeFrame = 0;
+
+        if (!RangeReadable(static_cast<char*>(loc) + kTrkCharsOff, 8u)) {
+            return;
+        }
+        void* coll = *reinterpret_cast<void**>(static_cast<char*>(loc) + kTrkCharsOff);
+        if (coll == nullptr || !Plausible(coll) ||
+            !RangeReadable(static_cast<char*>(coll) + kTrkCollListOff, 8u)) {
+            return;
+        }
+        void* list = *reinterpret_cast<void**>(static_cast<char*>(coll) + kTrkCollListOff);
+        if (list == nullptr || !Plausible(list) ||
+            !RangeReadable(static_cast<char*>(list) + kTrkListStoreOff, 8u)) {
+            return;
+        }
+        void* store = *reinterpret_cast<void**>(static_cast<char*>(list) + kTrkListStoreOff);
+        if (store == nullptr || !Plausible(store)) {
+            return;
+        }
+        const int n = *reinterpret_cast<int*>(static_cast<char*>(list) + kTrkListSizeOff);
+        if (n < 0 || n > 64) {
+            return;                     /* not a characters list we understand */
+        }
+        void* buf = *reinterpret_cast<void**>(static_cast<char*>(store) + kTrkStoreBufOff);
+        if (n > 0 && (buf == nullptr || !ListRangeOk(buf, n))) {
+            return;
+        }
+        void** slots = reinterpret_cast<void**>(buf);
+
+        /* First repeated pointer, if any.  n is capped at 64, so this is at
+         * most ~2k comparisons once a second. */
+        int dupA = -1;
+        int dupB = -1;
+        (void)dupB;
+        for (int i = 0; i < n && dupA < 0; i++) {
+            for (int j = 0; j < i; j++) {
+                if (slots[i] != nullptr && slots[i] == slots[j]) {
+                    dupA = j;
+                    dupB = i;
+                    break;
+                }
+            }
+        }
+
+        if (n == s_probeN && dupA < 0) {
+            return;                     /* nothing new to say */
+        }
+        s_probeN = n;
+
+        void* nm = LocNameStr(loc);
+        char ascii[20];
+        (void)ascii;
+        int nl = 0;
+        const int len = nm != nullptr ? ManagedStrLen(nm) : -1;
+        for (int i = 0; i < len && i < 18; i++) {
+            const char16_t c = ManagedStrChar(nm, i);
+            ascii[nl++] = (c >= 32 && c < 127) ? static_cast<char>(c) : '?';
+        }
+        ascii[nl] = 0;
+
+        LOGF("char: loc=%s n=%d", nl > 0 ? ascii : "?", n);
+        for (int i = 0; i < n; i++) {
+            LOGF("char[%d] %p", i, slots[i]);
+        }
+        if (dupA >= 0) {
+            LOGF("char: !! SAME POINTER idx=%d idx=%d (%p)",
+                 dupA, dupB, slots[dupA]);
+        }
+    }
+
+    /* v775: ZL + D-pad up/down changes the tractor work range in play.
+     *
+     * The game exposes the current pad state as a 56-byte value type at
+     * Game1.input (static slot 0xC95BCC8).  GetGamePadState 0x15887E0 takes
+     * the InputState in x0 and writes the value through x8, which is the
+     * same hidden-return-pointer ABI a normal AArch64 C++ struct return
+     * uses.  IsButtonDown 0xD65A0 takes (state*, buttonBit).
+     *
+     * We do NOT call Game1.IsPressEvent: that helper updates the game's
+     * global old-pad-state on every press and would steal button edges
+     * from vanilla menu/game input.  Two private booleans give us our own
+     * edges and touch nothing the game reads. */
+    constexpr uintptr_t kGame1InputSlotOff = 0xC95BCC8u;
+    constexpr uintptr_t kGetGamePadStateOff = 0x15887E0u;
+    constexpr uintptr_t kGamePadIsButtonDownOff = 0x0D65A0u;
+    /* v780: range switching is now a single LS (left stick click) press.
+     * Each press advances one step through 1x1 -> 3x3 -> 5x5 -> hidden -> 1x1.
+     * No modifier, no direction -- just click once.
+     *
+     * v785: hardware measurement (2026-11-29, diag row 20) showed that holding
+     * LS sets raw word 2 BIT 6: "rw=00000001/00000040".  IsButtonDown encodes
+     * the word in bits 5+ of the button value, so word 2 bit 6 is (2<<5)|6 =
+     * 0x46.  The old 0x40 probed word 2 BIT 0, which never lights -- that is
+     * why dg stayed at 7 (no bit 8) and ed stayed at 0. */
+    constexpr unsigned kPadLeftStick = 0x46u;   /* LS / L3: word2 bit6 */
+    struct alignas(8) GamePadStateRaw {
+        unsigned char raw[64];       /* the game writes the first 56 */
+    };
+    static bool s_rangePrevStick = false;
+    /* v783: read-only diagnostics for the LS range switch.  Shown on diag row
+     * 20 in test builds so one hardware pass tells us which gate is refusing
+     * the press:  bit0 = world gate passed, bit1 = inp readable,
+     * bit2 = getPad/isDown callable, bit3 = stick currently down. */
+    static unsigned s_rangeDiag = 0;
+    static unsigned s_rangeEdges = 0;
+    /* v784: raw first word of the GamePadState returned by getPad.  Lets one
+     * hardware pass tell us whether getPad is delivering live button bits at
+     * all (rw changes when LS is pressed) or the whole state is stale/zero. */
+    static unsigned s_lastPadRaw = 0;
+    static unsigned s_lastPadRaw2 = 0;
+
+    void PollTractorRangeCombo() {
+        s_rangeDiag = 0u;
+        if (g_tractorOn == 0u) {
+            s_rangePrevStick = false;
+            return;
+        }
+        s_rangeDiag |= 1u;                       /* tractor master on */
+        void* inp = *reinterpret_cast<void**>(g_base + kGame1InputSlotOff);
+        if (inp == nullptr || !Plausible(inp) || !RangeReadable(inp, 0x100u)) {
+            return;
+        }
+        s_rangeDiag |= 2u;                       /* Game1.input readable */
+        auto getPad = reinterpret_cast<GamePadStateRaw (*)(void*)>(
+            g_base + kGetGamePadStateOff);
+        auto isDown = reinterpret_cast<bool (*)(void*, unsigned)>(
+            g_base + kGamePadIsButtonDownOff);
+        GamePadStateRaw st = getPad(inp);
+        /* v784: snapshot the raw state words for the on-screen probe. */
+        s_lastPadRaw = *reinterpret_cast<const unsigned*>(&st.raw[0]);
+        s_lastPadRaw2 = *reinterpret_cast<const unsigned*>(&st.raw[8]);
+        const bool stick = isDown(&st, kPadLeftStick);
+        s_rangeDiag |= 4u;                       /* both pad calls returned */
+        if (stick) {
+            s_rangeDiag |= 8u;                   /* LS currently down */
+        }
+        const bool stickEdge = stick && !s_rangePrevStick;
+        s_rangePrevStick = stick;
+        if (!stickEdge) {
+            return;
+        }
+        ++s_rangeEdges;
+        s_tractorRangeIdx = (s_tractorRangeIdx + 1u) & 3u;
+        s_tractorRangeRelabel = 1u;
+        CommitTractorPrefs();
+        LOGF("tractor: range %u (LS)", s_tractorRangeIdx);
     }
 
     void HookGameUpdate(void* self, void* gameTime) {
@@ -24117,6 +27155,13 @@ namespace {
             }
         }
         const bool hasWorld = GameWorldRunning(menuNow);
+        /* v682: 看门狗必须在**早?之前**打点??         *
+         * 这个 hook ??!hasWorld 时会直接 return（加载页、标题页、任何菜单）??         * ??v680/v681 ??wd::Kick() 挂在 130 行之??—??加载页一帧都走不??         * 那里，于??s_frames 永远停在 0，线程永远建不出来，?臄?也永??         * 不响。v681「过??30 秒?无动静?的全部原因就是这个早?，与线程??         * ??svcBreak、与 creport 都无关??         *
+         * 挈? hasWorld 刚算出来的这里：每帧必经，任何界面都在数??*/
+        s_worldAlive = hasWorld ? 1u : 0u;
+        if (wd::kOn) {
+            wd::Kick(hasWorld);
+        }
         if (hasWorld) {
             /* Remember the identity of the running save so the latch can tell
              * a real new farm from the stale pointer after "return to title". */
@@ -24143,88 +27188,24 @@ namespace {
          * v644/v645: the quiet experiment was disproven (v641 still hung), and
          * it hid the tail of the log exactly where the console dies.  The gate
          * stays open; kNoLog decides whether the fs channel exists at all. */
+        /* v777: the fs/log gate is gone.  The only gameplay-relevant part of
+         * the old gate was the "returned to title" latch: once the world has
+         * been away with NO menu open, keep reporting "no world" until a
+         * genuinely new location pointer appears, so a stale pointer from the
+         * closed save cannot light the HUD back up on the character-creation
+         * screen.  The 60-frame sdlog teardown and every gate log line are
+         * removed with the logging system. */
         static bool s_gateInit = false;
         static bool s_wasWorld = false;
-        /* v644: v641 silenced every log line and closed the fs handle during
-         * the no-world window.  v641 still produced the same 2162-0004, so
-         * that theory is dead -- and it blinded us exactly where the console
-         * dies (the log stops at "gate: leave world" by construction).
-         * Restore v639-level logging (gate: every 300 frames, hit: once):
-         * normal volume, and the tail is readable again. */
         if (!s_gateInit) {
             s_gateInit = true;
             s_wasWorld = hasWorld;
-            g_logQuiet = 0;
-            sdlog::SetGate(true);
-            if (hasWorld) {
-                g_logWarmup = s_stFrame;   /* v646: cold boot into a save */
-            }
         }
         else if (hasWorld != s_wasWorld) {
-            if (!hasWorld) {
-                LOGF("gate: leave world f=%u", s_stFrame);
-                /* v643: latch the title mode.  From here until a genuinely new
-                 * farm appears, GameWorldRunning() answers false without
-                 * touching a game getter, so a stale location pointer can no
-                 * longer flip us back into "world is running" on the
-                 * character-creation screen. */
-                /* v644: only latch when NO menu is up.  Opening the TV,
-                 * inventory or a dialogue also flips hasWorld to false, and
-                 * v643 treated that as "returned to title": the HUD then
-                 * stayed dark until the location pointer changed (the user's
-                 * "watch TV -> HUD gone, change scene -> HUD back").  With a
-                 * menu up GameWorldRunning() is already false, so those frames
-                 * need no latch. */
-                if (menuNow == nullptr) {
-                    g_titleMode = 1;
-                }
-            }
-            sdlog::SetGate(true);
-            g_logQuiet = 0;
-            if (hasWorld) {
-                /* v646: reopen for this world, after the fresh 600-frame
-                 * warm-up in EnsureSettings().  The channel is still down
-                 * here, so this line itself is a no-op; the banner marks the
-                 * point where it comes back. */
-                g_logWarmup = s_stFrame;
-                ++g_logEpoch;
-                LOGF("gate: enter world f=%u", s_stFrame);
+            if (!hasWorld && menuNow == nullptr) {
+                g_titleMode = 1;
             }
             s_wasWorld = hasWorld;
-        }
-        {
-            static unsigned s_gateTick = 0;
-            if ((++s_gateTick % 300u) == 0u) {
-                LOGF("gate: f=%u menu=%d world=%d", s_stFrame,
-                     menuNow != nullptr ? 1 : 0, hasWorld ? 1 : 0);
-            }
-        }
-        /* v646: release the WHOLE fs channel before the system-keyboard
-         * applet switch.  Do NOT gate this on menuNow or on a hasWorld edge:
-         * the character-creation screen IS a menu, the save-exit confirmation
-         * is a menu, and hasWorld can already be false when either appears,
-         * so an edge-triggered test can miss the teardown completely.
-         *
-         * Instead: once the world has been away for 60 frames (~1 s), shut
-         * down sm:/fsp-srv/the SD filesystem and leave them down.  That is
-         * well before anyone can reach a text box, and it puts the process in
-         * exactly the zero-fs-session state that v645 proved safe on hardware.
-         * A short TV/inventory pause that comes back inside the grace period
-         * keeps the channel; a longer one reopens after a fresh 600-frame
-         * warm-up, appending to the same log. */
-        static unsigned s_noWorldFrames = 0;
-        if (!hasWorld) {
-            if (s_noWorldFrames < 60u) {
-                ++s_noWorldFrames;
-            }
-        } else {
-            s_noWorldFrames = 0;
-        }
-        if (!hasWorld && s_noWorldFrames >= 60u && sdlog::IsOpen()) {
-            /* Written while the channel is still up, so a reader of the log
-             * knows why the tail stops instead of assuming a crash. */
-            LOGM("log: channel closed for this process; restart game to log again");
-            sdlog::Shutdown();
         }
 
         /* v656: FitGridToMenu runs HERE, before the stand-down gate below.
@@ -24238,7 +27219,7 @@ namespace {
          * executed while the one menu it targets was on screen: dead code.
          * Hardware agrees from both sides -- the geode menu grew correctly in
          * the v539..v617 era (before the stand-down) and stopped growing from
-         * v618 on, which is the "打晶球修好了 / 后来被改走了" pair of reports.
+         * v618 on, which is the "打晶球修好了 / 后来袔?走了" pair of reports.
          *
          * It is pure memory reads/writes with every pointer range-checked
          * before use, it ran un-gated through v539..v617 without incident, and
@@ -24246,6 +27227,35 @@ namespace {
          * it is safe on the frames a menu has the world paused.  Nothing else
          * is being moved out of the gate. */
         FitGridToMenu();
+
+        /* v665: the R3 clamp runs HERE, above the stand-down gate -- same bug
+         * class as v656's FitGridToMenu, and the reason the "RS freezes the
+         * console" report came back.
+         *
+         * `hasWorld = GameWorldRunning(menuNow)` is false whenever a menu is
+         * open, so every frame a menu was up this hook stood down at the gate
+         * below and never reached SuppressStickMenus() (it sat at u2-stick,
+         * past the return).  Vanilla then ran the R3 path untouched:
+         *
+         *   Game1.Update          rightStickHoldTime += elapsed   (always)
+         *   Game1._update:12484   !IsButtonDown(RightStick) &&
+         *                         0 < rightStickHoldTime < emoteMenuShowTime
+         *                         -> chatBox.activate()
+         *
+         * That release arm has NO `activeClickableMenu == null` check -- unlike
+         * the emote arm at :13345 -- so a short R3 tap inside the backpack page
+         * activates the chat box, which calls showTextEntry and hands the
+         * display to the system software keyboard.  The console hangs there
+         * with the main thread alive: the exact report ("opened the backpack,
+         * pressed RS, froze, HOME still works") and the exact family of freeze
+         * this clamp was added for in v561.
+         *
+         * In play the clamp already worked, because a world means this hook
+         * gets past the gate -- which is why the report is "in the backpack
+         * page" and not "in the field".  One compare plus a 4-byte store while
+         * the button is held; it ran un-gated across v561..v614 in menus too,
+         * and it is a plain static field, so no managed call is involved. */
+        SuppressStickMenus();
 
         if (!hasWorld) {
             /* v635: keep the draw gate in step with this one.  It used to be
@@ -24271,7 +27281,16 @@ namespace {
             StMark("m-done");
             return;
         }
+        /* v775: poll the range combo only while a world is running, i.e.
+         * after the early return above.  No managed getter on the title or
+         * character-creation screens. */
+        PollTractorRangeCombo();
+        /* v695: the gp probe reports on the frame that is starting now. */
+        s_gpSeen = 0;
+        s_gpMark = 0;
+        s_gpLines = 0;
         StMark("u0");
+        s_objCount = 0;   /* v689: object-sweep index is per frame */
         /* v659: no menu open -> no map page exists.  The draw hooks used to
          * rely on s_worldAlive clearing s_mapPage here, but from v659 on they
          * run while a menu holds the world, so the menu-open frames no longer
@@ -24282,8 +27301,10 @@ namespace {
         }
         DiagRightStick();
         StMark("u1-diag");
-        SuppressStickMenus();
-        StMark("u2-stick");
+        /* v665: SuppressStickMenus() moved above the stand-down gate -- see the
+         * block next to FitGridToMenu().  Called there because with a menu open
+         * this line is never reached, and a menu is exactly where the R3 tap
+         * was still opening the chat box. */
         EnsureSettings();
         StMark("u3-cfg");
         /* v656: FitGridToMenu moved ABOVE the !hasWorld gate -- see the block
@@ -24294,6 +27315,223 @@ namespace {
         /* v542: light the desert mine's own elevator door on entry. */
         MaybePrepElevator();
         StMark("u5-elev");
+        /* v661: read-only duplicate-NPC probe.  Only reached with a world
+         * running, and it throttles itself to once a second per location. */
+        ProbeCharacters(SafeCurrentLocation());
+        StMark("u5b-char");
+        /* v668: NO removal anywhere.  See the note on DedupeCharacters.
+         *
+         * v667 moved the removal to the load window on the theory that a live
+         * world was the problem.  It is not: the build hung on the very first
+         * census-and-clean frame after loading a save, with no
+         * `dedupe: load cleanup finished` line in the log at all.
+         *
+         * The real reason is in NetCollection<T> (Netcode/NetCollection.cs):
+         * `GameLocation.characters` keeps THREE structures --
+         *     private List<Guid> guids;      // parallel to list
+         *     private List<T>    list;       // what we were mutating
+         *     private NetGuidDictionary<T, NetRef<T>> elements;  // the truth
+         * and `Remove(T)` goes through `elements.Remove(guid)`, whose
+         * OnValueRemoved handler is what shifts guids AND list together.
+         * Shrinking `list` by hand leaves guids one entry longer, so from that
+         * moment list[i] and guids[i] describe DIFFERENT villagers.  The next
+         * bookkeeping pass -- `fixProblems` calls characters.RemoveWhere() on
+         * load and every morning -- then indexes guids with a list index and
+         * removes the wrong entry, and the mismatch lands as an unhandled
+         * managed exception (no erpt, console frozen).  That is exactly the
+         * "freeze 13-40 s later, zero erpt" shape every build since v663 had.
+         *
+         * So: report only.  Removal needs `NetCollection<NPC>.Remove` or the
+         * guid field, neither of which is located yet. */
+        /* v663: duplicate-villager sweep.  No timer: the size probe runs every
+         * frame (four pointer hops, no game call), and a sweep only happens
+         * when the location changed or the list SIZE changed. */
+        /* v665: real removal, but paced.
+         *
+         * v664 ran dry (nothing deleted) and the console survived normal play,
+         * so the identification half is proven and the removal half is not.
+         * This block keeps the per-frame SIZE probe (four pointer hops, no game
+         * call) and only sweeps when the location changed or the count moved.
+         *
+         * v667: this call is DRY.  See the load-window block above -- removal
+         * moved there, and everything from here on only reports. */
+        {
+            static void* s_ddLoc = nullptr;
+            static int s_ddN = -1;
+            static int s_ddWait = 0;
+            void* ddLoc = SafeCurrentLocation();
+            if (ddLoc != nullptr) {
+                int n = -1;
+                const bool haveN = CharsSize(ddLoc, &n);
+                if (ddLoc != s_ddLoc) {
+                    s_ddLoc = ddLoc;
+                    s_ddN = haveN ? n : -1;
+                    s_ddWait = 1;
+                } else if (haveN && n != s_ddN) {
+                    s_ddN = n;
+                    s_ddWait = 1;
+                }
+                if (s_ddWait > 0) {
+                    --s_ddWait;
+                } else if (haveN) {
+                    if (DedupeCharacters(ddLoc, false) > 0) {
+                        s_ddN = -1;
+                        s_ddWait = 1;
+                    }
+                }
+            }
+        }
+        StMark("u5c-dedupe");
+        /* v693: per-frame characters COUNT.  RemoveFromCharacters() and
+         * AppendToCharacters() shrink and grow the element array by hand, so
+         * the one number that will betray a desync is this one: if it starts
+         * climbing (or drops by two instead of one) we have caught the list
+         * being mutated twice for one logical change.
+         *
+         * Four pointer hops, no game call, ~12 B a frame -- cheaper than the
+         * `o` lines and it answers a question they cannot. */
+        if (s_worldAlive != 0) {
+            void* chLoc = SafeCurrentLocation();
+            int chN = -1;
+            if (chLoc != nullptr && CharsSize(chLoc, &chN)) {
+                /* v694: identity of entry 0 as well as the count.  The question
+                 * this build has to answer is "is the one character in the farm
+                 * list our tractor, or something else?" -- if it is something
+                 * else, the hang is not in Horse.update at all and the whole
+                 * characters theory dies here instead of after another build. */
+                int cn = 0;
+                void* buf = CharsElems(chLoc, &cn);
+                void* e0 = nullptr;
+                char nm[20];
+                nm[0] = '\0';
+                if (buf != nullptr && cn >= 1) {
+                    e0 = reinterpret_cast<void**>(buf)[0];
+                    if (e0 != nullptr && Plausible(e0) &&
+                        NpcNameAscii(e0, nm, static_cast<int>(sizeof(nm))) <= 0) {
+                        nm[0] = '\0';
+                    }
+                }
+                /* v701: the IL2CPP initialisation state that isCollidingPosition
+                 * consults at 0x14DBDBC.  [base+0xbbc16d8] holds a pointer to
+                 * an int; 0 = never initialised, 1 = "in progress", 2 = done.
+                 * If the dying frame still reads 1, the metadata initialiser
+                 * (0x880) never completed -- which is exactly a main thread
+                 * parked forever inside `blr x20` / the wait branch, no erpt,
+                 * HOME still alive. */
+                int stv = -1;
+                (void)stv;
+                unsigned long long f1 = 0, c1 = 0;
+                (void)c1; (void)f1;
+                if (g_base != 0) {
+                    auto* slot = reinterpret_cast<void**>(g_base + 0xbbc16d8ull);
+                    if (slot != nullptr && *slot != nullptr && Plausible(*slot)) {
+                        stv = **reinterpret_cast<int**>(slot);
+                    }
+                    /* v703: the two statics 0x14B262C caches into -- the
+                     * "class ready" flag pointer and the class the cast tests
+                     * against.  A dead flag with a null cache, or a cache that
+                     * is not a plausible pointer, both say the same thing:
+                     * that type's metadata never finished coming up. */
+                    const void* pflag = reinterpret_cast<const void*>(g_base + 0xbacc0c20ull);
+                    const void* pcls = reinterpret_cast<const void*>(g_base + 0xbacc0c28ull);
+                    if (RangeReadable(pflag, 8)) {
+                        f1 = *reinterpret_cast<const unsigned long long*>(pflag);
+                    }
+                    if (RangeReadable(pcls, 8)) {
+                        c1 = *reinterpret_cast<const unsigned long long*>(pcls);
+                    }
+                }
+                /* v705: the lazy-init flag the second castclass at 0x14DC3F4
+                 * consults: [base+0xBAC05C0] is a pointer to the "class ready"
+                 * byte, [base+0xBAC05C8] the cached class.  Reading the byte
+                 * is what tells the fast path from the slow one -- a byte of
+                 * 0 on the dying frame means every call detours through the
+                 * runtime class initialiser at 0x7C438F0. */
+                unsigned long long f2 = 0, c2 = 0;
+                (void)c2;
+                int b2 = -1;
+                (void)b2;
+                if (g_base != 0) {
+                    const void* pflag2 = reinterpret_cast<const void*>(g_base + 0xbac05c0ull);
+                    const void* pcls2 = reinterpret_cast<const void*>(g_base + 0xbac05c8ull);
+                    if (RangeReadable(pflag2, 8)) {
+                        f2 = *reinterpret_cast<const unsigned long long*>(pflag2);
+                    }
+                    if (RangeReadable(pcls2, 8)) {
+                        c2 = *reinterpret_cast<const unsigned long long*>(pcls2);
+                    }
+                    if (f2 != 0 && RangeReadable(reinterpret_cast<const void*>(f2), 1)) {
+                        b2 = *reinterpret_cast<const signed char*>(f2);
+                    }
+                }
+            }
+        }
+        /* v694: what the tractor object itself believes about the mount.
+         *
+         * Horse.update (Horse.cs:215) has exactly three ways out of the
+         * mounting branch, and from outside they are indistinguishable:
+         *   221  rider.mount already set -> clears `mounting`, nulls `rider`,
+         *        Halt(), returns -- and does NOT remove the horse from the
+         *        location's character list
+         *   253  jump animation done -> characters.Remove(this) + rider.mount
+         *   else still converging: rider position is nudged 4px per frame
+         * The v693 ring showed the farm character list still holding exactly
+         * one entry while riding, i.e. 253 never took effect.  This line says
+         * which branch we are actually in:
+         *   m=1 pm=0  converging, never reaches the yJump test
+         *   m=1 pm=1  the 221 early-out, every frame
+         *   m=0 pm=1  finished once, but the Remove inside 253 did nothing
+         * 10 Hz is enough: the ring only ever holds the last ~3 seconds, and
+         * reading one getter that often is far below the per-frame budget. */
+        if (s_worldAlive != 0 && g_tractorOn != 0 && s_tractor != nullptr &&
+            (s_stFrame % 6u) == 0u) {
+            void* h = s_tractor;
+            if (Plausible(h)) {
+                int hst = -1;
+                (void)hst;
+                void* riderV = nullptr;
+                (void)riderV;
+                void* mountV = nullptr;
+                (void)mountV;
+                void* mf = *reinterpret_cast<void**>(
+                    static_cast<char*>(h) + kHorseMountingOff);
+                if (mf != nullptr && Plausible(mf) &&
+                    RangeReadable(static_cast<char*>(mf) + kNetValueOff2, 1u)) {
+                    hst = *reinterpret_cast<unsigned char*>(
+                        static_cast<char*>(mf) + kNetValueOff2);
+                }
+                void* rr = *reinterpret_cast<void**>(
+                    static_cast<char*>(h) + kHorseNetRiderOff);
+                if (rr != nullptr && Plausible(rr) &&
+                    RangeReadable(static_cast<char*>(rr) + kNetValueOff2, 8u)) {
+                    riderV = *reinterpret_cast<void**>(
+                        static_cast<char*>(rr) + kNetValueOff2);
+                }
+                void* pl = reinterpret_cast<void* (*)(void*)>(
+                    g_base + kGetPlayerOff)(nullptr);
+                if (pl != nullptr && Plausible(pl) &&
+                    RangeReadable(static_cast<char*>(pl) + kFarmerNetMountOff, 8u)) {
+                    void* pmr = *reinterpret_cast<void**>(
+                        static_cast<char*>(pl) + kFarmerNetMountOff);
+                    if (pmr != nullptr && Plausible(pmr) &&
+                        RangeReadable(static_cast<char*>(pmr) + kNetValueOff2, 8u)) {
+                        mountV = *reinterpret_cast<void**>(
+                            static_cast<char*>(pmr) + kNetValueOff2);
+                    }
+                }
+            }
+        }
+        /* v666: village-wide census, ~every 10 s.  This is the detector that
+         * does not need a clean save: it compares the TOTAL number of entries
+         * per villager name across every location, so a copy that was created
+         * anywhere shows up as `'Penny' 3 -> 4` even when the save is already
+         * full of old copies and the new one is standing next to an old one. */
+        {
+            static unsigned s_censusTick = 0;
+            if ((++s_censusTick % 600u) == 0u) {
+                CensusVillagers();
+            }
+        }
         if (s_saveAskFrame < 0xFFFFu) {
             ++s_saveAskFrame;      /* v379: throttle counter for switch saves */
         }
@@ -24312,7 +27550,7 @@ namespace {
          * v357, and while automation runs TraceStep() marks it dirty on every
          * action -- so this block was asking the game to SAVE every 2 seconds.
          * docs/FEATURES.md 3.3 records exactly that pattern as the source of
-         * Switch error 2002-0007 ("后台 Task 出错，主线程还活着"): v310 did the
+         * Switch error 2002-0007 ("后台 Task 出错，主线程还活?"): v310 did the
          * same thing per click and had to be removed in v311.  The trace value
          * still lives in RAM for the readout; it just never goes to disk. */
         /* v383: NO save request, ever.  Hardware, twice:
@@ -24334,8 +27572,15 @@ namespace {
              * is the only place the async save is known to complete. */
             TryPerformSave();
         }
-        if (kTractor && !kDiagNoAuto && g_tractorOn != 0) {
+        if (kTractor && !kDiagNoAuto && !kDiagNoToolUse && g_tractorOn != 0) {
+            /* v686: bracket the call.  'u6-tractor' below is emitted AFTER
+             * AutoTractorUse() returns, so a hang inside it left no trace at
+             * all -- which is exactly the report we are chasing ("open the
+             * tractor, work the field, picture freezes, HOME still works").
+             * t-in present + t-out missing pins the hang to this one call. */
+            StMark("t-in");
             AutoTractorUse();
+            StMark("t-out");
         }
         StMark("u6-tractor");
         /* v293: sampled here because the draw path must not call managed code.
@@ -24348,7 +27593,7 @@ namespace {
          * taken here (once a second) and the HUD only draws the copy. */
         /* v540: the HUD and the calendar's gift tooltip share the same
          * date/season cache (s_wxValid / s_wxSeason / s_wxDay), but only the
-         * HUD used to refresh it.  Switching 左上角信息 off therefore froze that
+         * HUD used to refresh it.  Switching 左上角信??off therefore froze that
          * cache: the calendar hover went dead while 社交 page kept working,
          * because the social page reads the gift table directly.
          *
@@ -24359,7 +27604,8 @@ namespace {
         /* v614: and nothing at all while the world is paused behind a menu or
          * has not been created yet -- see WorldIsRunning(). */
         const bool worldRunning = WorldIsRunning();
-        s_worldAlive = worldRunning ? 1u : 0u;
+        /* v682: s_worldAlive ??wd::Kick 都已上移??hasWorld 处（早?之前），
+         * 这里不再重?打点 —??否则加载页仍然数不到帧??*/
         StMark(worldRunning ? "u8-world" : "u8-idle");
         if (worldRunning && (hudSample || (kGiftHint && g_giftOn != 0))) {
             if (hudSample) {
@@ -24399,7 +27645,7 @@ namespace {
             }
         }
         /* v486: the crop and machine bubbles are built here, outside the
-         * 左上角信息 gate and outside BuildHudStrings(), because they have
+         * 左上角信??gate and outside BuildHudStrings(), because they have
          * their own switch (作物/机器提示).  v468 gave them their own entry
          * point for exactly this reason, but left the only call inside the
          * g_hudOn block, so turning the HUD off still took both bubbles with
@@ -24490,9 +27736,11 @@ namespace {
          * own clock update still happens afterwards.  Everything it needs is
          * checked here; it never runs from the overlay's thread. */
         ServiceTimeRequest();
+        StMark("o-in");
         if (s_origGameUpdate != nullptr) {
             s_origGameUpdate(self, gameTime);
         }
+        StMark("o-out");
         /* v392: the switch mask <-> Farmer.disconnectDay.
          *
          * The pending write goes FIRST.  HookOptionsPageDraw only raises the
@@ -24522,7 +27770,46 @@ namespace {
         if (kAutomate) {
             StMark("u9-auto-in");
             AutomateTick();
+            /* v734: decide the scythe overlay HERE, in the update phase -- the
+             * draw hook must never call a managed getter.
+             *
+             * v736: the scythe is a MeleeWeapon whose ItemId is "47" (golden
+             * "53"), NOT "Scythe", so the old name test never matched and the
+             * overlay stayed off.  MeleeWeapon.isScythe() is the game's own
+             * answer (four String.Equals against the static ids) and the
+             * project already trusts it for the tractor; ToolIsScythe guards
+             * the lazy virtual fallback at +0x78. */
+            {
+                void* vpl = CarryPlayer();
+                void* vitem = (vpl != nullptr)
+                    ? reinterpret_cast<void* (*)(void*)>(
+                          g_base + kCurrentToolOff)(vpl)
+                    : nullptr;
+                const bool von = kConnViz && s_worldAlive != 0 &&
+                                 ToolIsScythe(vitem);
+                if ((von ? 1 : 0) != static_cast<int>(s_vizOn)) {
+                    s_vizOn = von ? 1u : 0u;
+                    LOGF("viz: %s live=%d red=%d", von ? "on" : "off",
+                         s_vizLiveN, s_vizRedN);
+                }
+                /* Heartbeat: the ring only keeps ~1 MB (about 20 s of stage
+                 * marks), so a single transition line is usually rolled out
+                 * before the log is fetched.  One line every 256 passes makes
+                 * the state survive long enough to be read. */
+                static unsigned s_vizBeat = 0;
+                if (++s_vizBeat >= 256u) {
+                    s_vizBeat = 0;
+                    LOGF("viz: beat on=%d live=%d red=%d core=%d chest=%d drew=%d",
+                         static_cast<int>(s_vizOn), s_vizLiveN, s_vizRedN,
+                         s_vizCoreN, s_vizChestN, s_vizDraws);
+                    s_vizDraws = 0;
+                }
+            }
             StMark("u10-auto-out");
+            /* v748: the 48-slot swap lives in the UPDATE phase.  It calls
+             * managed code (GetOrCreateGlobalInventory / Add / set_Item), and
+             * doing that from the draw hook is exactly the v392 freeze. */
+            Bag48Tick();
         }
         /* After the game has advanced every sprite, before it draws: this is
          * the only window where the source rect we write will be the one used.
@@ -24679,11 +27966,28 @@ namespace {
                         s_discGift = (v & kMaskGiftOffBit) != 0u ? 0u : 1u;
                         s_discCrop = (v & kMaskCropOffBit) != 0u ? 0u : 1u;
                         s_discAnim = (v & kMaskAnimOffBit) != 0u ? 0u : 1u;
+                        /* v775: the upper half needs its own marker.  An
+                         * older preferences file has our tag in bit 14 but
+                         * bit 20 clear, so it must keep the defaults. */
+                        if ((v & kMaskTractorValidBit) != 0u) {
+                            s_tractorSpeedIdx = (v >> kMaskTractorSpeedShift) & 3u;
+                            s_tractorRangeIdx = (v >> kMaskTractorRangeShift) & 3u;
+                            /* v780: 3 is now a legal (hidden) step.  Only
+                             * values >= 4, which cannot come from our own
+                             * writes, fall back to the old 3x3 default. */
+                            if (s_tractorRangeIdx > 3u) {
+                                s_tractorRangeIdx = 1u;
+                            }
+                        }
+                        s_tractorSpeedRelabel = 1u;
+                        s_tractorRangeRelabel = 1u;
+                        ApplyTractorSpeedPatch();
                         g_savedMask = kMaskTag | s_fileMask |
                                       (s_discHud == 0 ? kMaskHudOffBit : 0u) |
                                       (s_discGift == 0 ? kMaskGiftOffBit : 0u) |
                                       (s_discCrop == 0 ? kMaskCropOffBit : 0u) |
-                                      (s_discAnim == 0 ? kMaskAnimOffBit : 0u);
+                                      (s_discAnim == 0 ? kMaskAnimOffBit : 0u) |
+                                      TractorPrefBits();
                         for (int i = 1; i < kRowCount; i++) {
                             g_rowOn[i] = (s_fileMask >> i) & 1u;
                         }
@@ -24697,6 +28001,9 @@ namespace {
                         /* v656: the bundle row comes from disconnectDay
                          * bit 28, not from the mask bits. */
                         g_rowOn[kRowBundle] = s_discBundle;
+                        /* v775: buttons, always drawn checked. */
+                        g_rowOn[kRowTractorSpeed] = 1u;
+                        g_rowOn[kRowTractorRange] = 1u;
                         g_tractorOn = g_rowOn[kRowMaster];
                         g_mapOn = g_rowOn[kRowMap];
                     }
@@ -24789,10 +28096,9 @@ namespace {
          * ANY menu is open (GameWorldRunning() answers false when
          * menuNow != nullptr).  The mod page IS a menu, so from v637 on this
          * early return fired on every frame the page was actually on screen:
-         * the falling-edge loop below never ran, a click on the 自动售卖箱 row
+         * the falling-edge loop below never ran, a click on the 臊?唍???row
          * toggled the box and nothing else -- no ratio step, no relabel, no
-         * persistence.  That is exactly the "自动售卖机不能换比例了，被改成
-         * 勾选了" regression the user reported for the v1.11 line, and it also
+         * persistence.  That is exactly the "臊?唍?机不能换比例了，袔???         * 勾?了" regression the user reported for the v1.11 line, and it also
          * silently disabled the change detector for every other row.
          *
          * v639 added this gate for the character-creation screen, where the
@@ -24867,6 +28173,41 @@ namespace {
                      * "trim the stock" trigger. */
                     s_trimSweepReq = 1u;
                 }
+                else if (i == kRowSpeed && g_rowOn[i] == 0u) {
+                    /* v774: falling edge of the held-check button. */
+                    g_rowOn[i] = 1u;
+                    *reinterpret_cast<unsigned char*>(
+                        reinterpret_cast<unsigned char*>(el) + 0x51) = 1;
+                    s_speedIdx = (s_speedIdx + 1u) & 3u;
+                    s_speedRelabel = 1u;
+                    s_discDirty = 1;
+                    ApplySpeedPatch();
+                }
+                else if (i == kRowFish && g_rowOn[i] != s_fishOn) {
+                    /* v774: ordinary switch.  The generic change detector
+                     * persists it; the code patch has to follow at once. */
+                    s_fishOn = g_rowOn[i];
+                    ApplyFishPatch();
+                }
+                else if (i == kRowTractorSpeed && g_rowOn[i] == 0u) {
+                    /* v775: falling edge of the held-check button. */
+                    g_rowOn[i] = 1u;
+                    *reinterpret_cast<unsigned char*>(
+                        reinterpret_cast<unsigned char*>(el) + 0x51) = 1;
+                    s_tractorSpeedIdx = (s_tractorSpeedIdx + 1u) & 3u;
+                    s_tractorSpeedRelabel = 1u;
+                    ApplyTractorSpeedPatch();
+                    CommitTractorPrefs();
+                }
+                else if (i == kRowTractorRange && g_rowOn[i] == 0u) {
+                    /* v780: the menu twin of the LS click; now 4 steps. */
+                    g_rowOn[i] = 1u;
+                    *reinterpret_cast<unsigned char*>(
+                        reinterpret_cast<unsigned char*>(el) + 0x51) = 1;
+                    s_tractorRangeIdx = (s_tractorRangeIdx + 1u) & 3u;
+                    s_tractorRangeRelabel = 1u;
+                    CommitTractorPrefs();
+                }
             }
             g_tractorOn = g_rowOn[kRowMaster];
             g_mapOn = g_rowOn[kRowMap];
@@ -24877,6 +28218,18 @@ namespace {
             if (s_keepRelabel != 0u) {
                 s_keepRelabel = 0u;
                 RenderKeepLabel(g_ourElems[kRowKeep]);
+            }
+            if (s_speedRelabel != 0u) {
+                s_speedRelabel = 0u;
+                RenderSpeedLabel(g_ourElems[kRowSpeed]);
+            }
+            if (s_tractorSpeedRelabel != 0u) {
+                s_tractorSpeedRelabel = 0u;
+                RenderTractorSpeedLabel(g_ourElems[kRowTractorSpeed]);
+            }
+            if (s_tractorRangeRelabel != 0u) {
+                s_tractorRangeRelabel = 0u;
+                RenderTractorRangeLabel(g_ourElems[kRowTractorRange]);
             }
 
             /* Stage the values TryPerformSave injects into the serialised copy.
@@ -24942,7 +28295,8 @@ namespace {
                                   (g_rowOn[kRowHud] == 0 ? kMaskHudOffBit : 0u) |
                                   (g_rowOn[kRowGift] == 0 ? kMaskGiftOffBit : 0u) |
                                   (g_rowOn[kRowCrop] == 0 ? kMaskCropOffBit : 0u) |
-                                  (g_rowOn[0] == 0 ? kMaskAnimOffBit : 0u);
+                                  (g_rowOn[0] == 0 ? kMaskAnimOffBit : 0u) |
+                                  TractorPrefBits();
                     /* v431 experiment: also put it into the LIVE Options, with
                      * a plain 4-byte store -- no managed call, nothing that can
                      * deadlock.  TryPerformSave only runs at a farm save, so
@@ -25666,7 +29020,7 @@ namespace {
                 g_saveWanted = 1;   /* ask for a real save on this frame */
             }
             s_optBit = *flag;
-            /* v469: row 0 (动画加速2倍) is the game's OWN option, so its state
+            /* v469: row 0 (动画加???? is the game's OWN option, so its state
              * lives in this byte and only ever reached the disk through
              * startup_preferences -- the file this mod stopped writing in v427.
              * That is why the box came back ticked after a restart while every
@@ -25924,12 +29278,12 @@ namespace {
     /* The string object we last built the weather line from.  The calendar key
      * alone is not enough: at load Game1.weatherForTomorrow still holds its
      * default "Sun" until the day is applied, so the first frame built "明日
-     * 晴" and the key never changed again -- the row kept showing the default
+     * ?? and the key never changed again -- the row kept showing the default
      * while the TV said rain.  Strings are immutable in .NET, so a new value
      * is always a new pointer. */
     void* s_weatherPtr = nullptr;
     /* The slot the weather line was built from, corrected.  The draw path used
-     * to re-read the field every frame, which is how the row could show "雨"
+     * to re-read the field every frame, which is how the row could show "??
      * next to a sunny icon while the text was stale. */
     int   s_weatherSlot = -1;
     int   s_weatherShownSlot = -2;
@@ -25951,7 +29305,9 @@ namespace {
     int   s_wxStable = 0;
     void* s_wxLastPtr = nullptr;
     /* Diagnostic block: one line per item, built in the update hook. */
-    constexpr int kDiagLines = 17;
+    /* v669: 17 = 步?号，18/19/20 = S0 三条跾?的原始返回码??     * 加这三?的原因很直接：ring 的?出?人去? overlay、还得开??3 秒，
+     * v668 已经因为这一步没做?袈???没跑"?次?结论直接上屏，???     * 戛?就能定?，不再依赖任何?出动作??*/
+    constexpr int kDiagLines = 21;
     CachedStr s_diag[kDiagLines]{};
 
     /* Phase-3 probe result.  Filled in the update hook, formatted into
@@ -26482,15 +29838,25 @@ namespace {
             return;
         }
         const int wdY = WrapperValue(ReadFieldPtr(obj, kWorldDateYearOff));
+        (void)wdY;
         const int wdS = WrapperValue(ReadFieldPtr(obj, kWorldDateSeasonOff));
+        (void)wdS;
         const int wdD = WrapperValue(ReadFieldPtr(obj, kWorldDateDayOff));
+        (void)wdD;
         const int nwY = WrapperValue(ReadFieldPtr(obj, 0x60u));
+        (void)nwY;
         const int nwS = WrapperValue(ReadFieldPtr(obj, 0x68u));
+        (void)nwS;
         const int nwD = WrapperValue(ReadFieldPtr(obj, 0x70u));
+        (void)nwD;
         void* bundles = ReadFieldPtr(obj, 0xD0u);
+        (void)bundles;
         void* bRewards = ReadFieldPtr(obj, 0xD8u);
+        (void)bRewards;
         void* netBData = ReadFieldPtr(obj, 0xE0u);
+        (void)netBData;
         void* cacheData = ReadFieldPtr(obj, 0xE8u);
+        (void)cacheData;
         LOGF("bp611: obj=%p wd=%d/%d/%d nws=%d/%d/%d b=%p br=%p nbd=%p cache=%p",
              obj, wdY, wdS, wdD, nwY, nwS, nwD, bundles, bRewards, netBData,
              cacheData);
@@ -26976,7 +30342,7 @@ namespace {
      * This is the field the TV reads in single player.  A netWorldState lookup
      * was tried on 2026-11-06 and reverted: GetWeatherForLocation("Default")
      * returned a fresh LocationWeather whose WeatherForTomorrow is the default
-     * "Sun", so the row went back to always saying 晴. */
+     * "Sun", so the row went back to always saying ?? */
     /* Resolve today's birthday NPC and the crop window inside its sheet.
      *
      * Called when the day changes -- and again on a timer while it keeps
@@ -27037,8 +30403,7 @@ namespace {
      *
      * These are MEASURED, not guessed.  v449-v451 assumed a full-width CJK
      * glyph advances by one whole line height, and the box came out ~70% wider
-     * than its text -- obvious the moment a longer string was shown ("6 天·
-     * 已浇水" left a third of the panel empty on the right).
+     * than its text -- obvious the moment a longer string was shown ("6 天??     * 已浇?? left a third of the panel empty on the right).
      *
      * Calibration, from a screenshot of v451 with dialogueFont:
      *
@@ -27067,7 +30432,7 @@ namespace {
     /* v468: the two tile bubbles -- crop growth and machine timer.
      *
      * They used to sit at the end of BuildHudStrings, which returns early when
-     * the 左上角信息 switch is off.  So turning the HUD rows off silently took
+     * the 左上角信??switch is off.  So turning the HUD rows off silently took
      * both bubbles with it, even though their own switch (作物/机器提示) was
      * still on.  They are world-space labels, not HUD rows, so they get their
      * own entry point and the update hook calls it unconditionally. */
@@ -27119,9 +30484,9 @@ namespace {
                     /* v499: fruit tree (1), bush (2), giant crop (3).  Name on
                      * line 1, state on line 2, no icon -- the icon plumbing is
                      * per item and these three do not need it to be useful. */
-                    static const char16_t kReady[] = u"\u53EF\u91C7\u6458";   /* 可采摘 */
-                    static const char16_t kUnripe[] = u"\u672A\u6210\u719F";  /* 未成熟 */
-                    static const char16_t kChop[] = u"\u53EF\u780D\u4F10";    /* 可砍伐 */
+                    static const char16_t kReady[] = u"\u53EF\u91C7\u6458";   /* 叇???*/
+                    static const char16_t kUnripe[] = u"\u672A\u6210\u719F";  /* 月???*/
+                    static const char16_t kChop[] = u"\u53EF\u780D\u4F10";    /* 叠???*/
                     static const char16_t kNoFruit[] = u"\u65E0\u679C";        /* 无果 */
                     char16_t state[16];
                     int sl = 0;
@@ -27130,7 +30495,7 @@ namespace {
                             sl = AppendUnsigned(state, sl,
                                                 static_cast<unsigned>(s_cropCount));
                             state[sl++] = u' ';
-                            state[sl++] = u'\u4E2A';                        /* 个 */
+                            state[sl++] = u'\u4E2A';                        /* ??*/
                         }
                         else if ((s_cropFlags & 0x200u) != 0 && s_cropDays > 0) {
                             /* v514: young tree -> days until it can bear fruit */
@@ -27142,7 +30507,7 @@ namespace {
                             sl = AppendUnsigned(state, sl,
                                                 static_cast<unsigned>(s_cropDays));
                             state[sl++] = u' ';
-                            static const char16_t kDays[] = u"\u5929";       /* 天 */
+                            static const char16_t kDays[] = u"\u5929";       /* ??*/
                             for (int i = 0; kDays[i] != 0 && sl < 12; ++i) {
                                 state[sl++] = kDays[i];
                             }
@@ -27161,7 +30526,7 @@ namespace {
                         }
                         else if ((s_cropFlags & 0x400u) != 0) {
                             static const char16_t kW[] =
-                                u"\u51AC\u5B63\u505C\u4EA7";   /* 冬季停产 */
+                                u"\u51AC\u5B63\u505C\u4EA7";   /* ?停产 */
                             for (int i = 0; kW[i] != 0 && sl < 12; ++i) {
                                 state[sl++] = kW[i];
                             }
@@ -27182,7 +30547,7 @@ namespace {
                             sl = AppendUnsigned(state, sl,
                                                 static_cast<unsigned>(s_cropDays));
                             state[sl++] = u' ';
-                            static const char16_t kDays[] = u"\u5929";       /* 天 */
+                            static const char16_t kDays[] = u"\u5929";       /* ??*/
                             for (int i = 0; kDays[i] != 0 && sl < 12; ++i) {
                                 state[sl++] = kDays[i];
                             }
@@ -27227,8 +30592,7 @@ namespace {
                 else if ((s_cropFlags & 1u) != 0) {
                     /* v451: three facts, two lines.
                      *
-                     *   [icon] 防风草
-                     *          8 天·已浇水
+                     *   [icon] 防???                     *          8 天·已浇水
                      *
                      * Line 1 is WHAT the crop is, line 2 is its state.  That
                      * split is what keeps the box narrow: putting the name
@@ -27243,7 +30607,7 @@ namespace {
                     int sl = 0;
                     if ((s_cropFlags & 4u) != 0) {
                         static const char16_t kX[] =
-                            u"\u5DF2\u67AF\u840E";              /* 已枯萎 */
+                            u"\u5DF2\u67AF\u840E";              /* 已枯??*/
                         for (int i = 0; kX[i] != 0 && sl < 8; ++i) {
                             state[sl++] = kX[i];
                         }
@@ -27258,7 +30622,7 @@ namespace {
                         sl = AppendUnsigned(state, sl,
                                             static_cast<unsigned>(s_cropDays));
                         state[sl++] = u' ';
-                        state[sl++] = u'\u5929';                    /* 天 */
+                        state[sl++] = u'\u5929';                    /* ??*/
                     }
 
                     const bool named = s_cropName != nullptr;
@@ -27348,8 +30712,8 @@ namespace {
                 s_machSig = msig;
                 s_machShow = 0;
                 if ((s_machFlags & 1u) != 0) {
-                    /* "还剩 3小时20分" / "还剩 45分" / "还剩 1天4小时", or
-                     * "可收获" once the job is done. */
+                    /* "还剩 3小时20?? / "还剩 45?? / "还剩 1??小时", or
+                     * "叔??? once the job is done. */
                     char16_t time[20];
                     int tn = 0;
                     if ((s_machFlags & 2u) != 0) {
@@ -27704,7 +31068,7 @@ namespace {
          * v653 put the throttle first, which made the warm-up tick only every
          * 10th frame -- 240 ticks turned into 2400 frames (40 s), so the row
          * simply did not appear for the first 40 seconds after entering a
-         * world.  That is exactly what "献祭物品不显示了" looked like.
+         * world.  That is exactly what "猥?物品不显示了" looked like.
          *
          * Order is now: enabled -> warm-up -> throttle -> sample.  The
          * throttle still runs the managed chain at most every 10 frames
@@ -27714,7 +31078,7 @@ namespace {
             ClearBundleHint();
             return;
         }
-        /* v656: the 献祭物品提示 row on the mod page.  Default is on, so a
+        /* v656: the 猥?物品提示 row on the mod page.  Default is on, so a
          * save written by an older build (no bit 28) behaves exactly as
          * before. */
         if (s_discBundle == 0u) {
@@ -27973,7 +31337,7 @@ namespace {
             return;
         }
         /* v486: the tile bubbles are NOT built here any more.  They used to sit
-         * at the end of this function, which returns early when 左上角信息 is
+         * at the end of this function, which returns early when 左上角信??is
          * off -- so switching the HUD block off silently killed the crop and
          * machine bubbles too, even though 作物/机器提示 was still on.  They
          * are world-space labels with their own switch, so the update hook now
@@ -28004,7 +31368,7 @@ namespace {
                                                         : nullptr;
             /* A festival day arrives as "Festival", which is useless on its
              * own -- the calendar knows which one it is, so say so:
-             * "明日 花舞节" instead of "明日 节日".  The name table is ours;
+             * "明日 花舞?? instead of "明日 节日".  The name table is ours;
              * the decision to show a festival at all came from the game. */
             if (slot == 6 && s_wxValid != 0) {
                 int ts = s_wxSeason;
@@ -28194,6 +31558,50 @@ namespace {
              * out for good (see docs/RETROSPECTIVE_ACTIVE_SAVE.md), so the row
              * only ever showed a frozen "ps=0" -- one line of noise on every
              * frame for nothing. */
+
+            /* v670: S1a —??16 MiB CodeMemory 创建 + 长期持有??             *
+             * 同一??S0 已验证的 svcCreateCodeMemory 链，放大??16 MiB
+             * 并持??30 秒，期间??t=0/10/20/30s 写四丸?同立即数的桩
+             * ??RW 视图、从 Rx 视图执?。?骤号对照 s1a.cpp ??kStep??*/
+            {
+                char s1tmp[40];
+                snprintf(s1tmp, sizeof(s1tmp), "S1 st=%u run=%u",
+                         static_cast<unsigned>(g_s1a_step),
+                         static_cast<unsigned>(g_s1a.ran));
+                DiagLine(17, s1tmp);
+
+                /* c/o/s = create/map-owner/map-slave 的原??rc??                 * x     = t=0 的?次执行返回?；
+                 * h     = 持有结果?? 全程??/ 0 有一次执行不??/ 0 朼?始??                 * create 失败时只??rc，后面的字???0 没有意义??*/
+                char a[56];
+                if (g_s1a.create_rc != 0u) {
+                    snprintf(a, sizeof(a), "S1A c=%X STOP", g_s1a.create_rc);
+                } else {
+                    snprintf(a, sizeof(a), "S1A c=0 o=%X s=%X x=%X h=%u",
+                             g_s1a.owner_rc, g_s1a.slave_rc,
+                             g_s1a.exec_vals[0], g_s1a.held);
+                }
+                DiagLine(18, a);
+
+                /* 四?执?的返回?依次期??4D/4E/4F/50。全对才证明
+                 * 16 MiB 双?图全程可写?Rx 全程能看到新写的指令??*/
+                char b[56];
+                snprintf(b, sizeof(b), "S1B e0=%X e1=%X e2=%X e3=%X",
+                         g_s1a.exec_vals[0], g_s1a.exec_vals[1],
+                         g_s1a.exec_vals[2], g_s1a.exec_vals[3]);
+                DiagLine(19, b);
+
+                /* v783: row 20 repurposed from the retired S1C probe to the
+                 * tractor range switch.  dg = s_rangeDiag bits
+                 * (1 master on, 2 input readable, 4 pad calls returned,
+                 * 8 LS down); ed = edges seen; sp/rr = speed/range step;
+                 * on = g_tractorOn.  One press should bump ed and rr. */
+                char c[62];
+                snprintf(c, sizeof(c), "TRC dg=%u ed=%u rr=%u rw=%08X/%08X",
+                         s_rangeDiag, s_rangeEdges,
+                         s_tractorRangeIdx & 3u,
+                         s_lastPadRaw, s_lastPadRaw2);
+                DiagLine(20, c);
+            }
         }
 
         /* Birthday: today's first, then tomorrow's.  One row, no icon.
@@ -28235,7 +31643,7 @@ namespace {
                         buf[n++] = name[i];
                     }
                     /* The " f0s0t0" probe tag used to be appended here in dev
-                     * builds.  It was visible text ("今日 山姆 f0s0t0生日"),
+                     * builds.  It was visible text ("今日 山? f0s0t0生日"),
                      * which reads as a bug rather than a readout -- and the
                      * same three bits are already on the diagnostic row. */
                     const char16_t suf[] = u"生日";
@@ -29171,12 +32579,200 @@ namespace {
 
     }
 
+    /* v734: the connection overlay.  Drawn from HookDrawHud, before its
+     * original, i.e. while Game1's SpriteBatch is already begun.  Only active
+     * while the scythe is equipped and only for data produced by the pass that
+     * just ran, so a stale frame can never paint old tiles.
+     *
+     * Green  = a 2px frame around a tile the group walk accepted
+     * Green block = a group machine (centre of its tile)
+     * Red    = a registered machine that joined no group
+     * Yellow = a group chest
+     *
+     * Everything is the game's own 1x1 white texture; no managed allocation and
+     * no writes to game state, so this cannot repeat the v727 crash class. */
+    void DrawConnViz(void* batch) {
+        if (!kConnViz || s_vizOn == 0 || batch == nullptr || !Plausible(batch)) {
+            return;
+        }
+        /* The data is rebuilt every automation pass (~1/8 s) and stays valid
+         * until the player leaves the location, so the overlay is steady while
+         * the scythe is held -- not a one-frame flash.  Both reads are raw. */
+        if (s_vizLoc == nullptr || SafeCurrentLocation() != s_vizLoc) {
+            return;
+        }
+        void* vp = reinterpret_cast<void*>(g_base + kViewportOff);
+        void* uivp = reinterpret_cast<void*>(g_base + kUiViewportOff);
+        if (!RangeReadable(vp, 16u) || !RangeReadable(uivp, 16u)) {
+            return;
+        }
+        unsigned char* v = reinterpret_cast<unsigned char*>(vp);
+        unsigned char* u = reinterpret_cast<unsigned char*>(uivp);
+        const int vx = *reinterpret_cast<int*>(v);
+        const int vy = *reinterpret_cast<int*>(v + 4);
+        const int vw = *reinterpret_cast<int*>(v + 8);
+        const int uw = *reinterpret_cast<int*>(u + 8);
+        if (vw <= 0 || uw <= 0) {
+            return;
+        }
+        void* tex = *reinterpret_cast<void**>(g_base + kStaminaRectOff);
+        if (tex == nullptr || !Plausible(tex)) {
+            return;
+        }
+        const float scale = static_cast<float>(uw) / static_cast<float>(vw);
+        const int side = static_cast<int>(64.0f * scale + 0.5f);
+        if (side < 4 || side > 512) {
+            return;
+        }
+        auto drawRect = reinterpret_cast<DrawRectFn>(g_base + kDrawRectOff);
+        auto blit = [&](int sx, int sy, int w, int h, u32 color) {
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            const u64 xy = (static_cast<u64>(static_cast<u32>(sy)) << 32) |
+                           static_cast<u32>(sx);
+            const u64 wh = (static_cast<u64>(static_cast<u32>(h)) << 32) |
+                           static_cast<u32>(w);
+            drawRect(batch, tex, xy, wh, color);
+        };
+        auto origin = [&](int tx, int ty, int* ox, int* oy) {
+            const float wx = static_cast<float>(tx) * 64.0f;
+            const float wy = static_cast<float>(ty) * 64.0f;
+            *ox = static_cast<int>((wx - static_cast<float>(vx)) * scale);
+            *oy = static_cast<int>((wy - static_cast<float>(vy)) * scale);
+        };
+        /* v737: option B -- a thin frame per tile instead of a filled square.
+         *
+         * The paths are one tile wide and already read as floor boards, so a
+         * frame hugs them and the ground stays visible; 37 filled 64x64 squares
+         * painted a green film over the whole farm (v734-v736).  Neighbouring
+         * frames land on the same pixel column, so a run of path stays 2px. */
+        const int frame = side >= 96 ? 3 : 2;
+        auto outline = [&](int tx, int ty, u32 color) {
+            int sx = 0;
+            int sy = 0;
+            origin(tx, ty, &sx, &sy);
+            blit(sx, sy, side, frame, color);                /* top    */
+            blit(sx, sy + side - frame, side, frame, color); /* bottom */
+            blit(sx, sy, frame, side, color);                /* left   */
+            blit(sx + side - frame, sy, frame, side, color); /* right  */
+        };
+        auto coreBlock = [&](int tx, int ty, u32 color) {
+            int sx = 0;
+            int sy = 0;
+            origin(tx, ty, &sx, &sy);
+            const int n = side / 3;
+            blit(sx + (side - n) / 2, sy + (side - n) / 2, n, n, color);
+        };
+        /* Red first so a tile that is both (should not happen) ends green.
+         * v738: an unconnected machine is now the same shape as a connected
+         * one -- frame plus a centre block -- so all four states read the same
+         * way and only the colour differs. */
+        for (int i = 0; i < s_vizRedN; ++i) {
+            outline(s_vizRedX[i], s_vizRedY[i], 0xE00000FFu);
+            coreBlock(s_vizRedX[i], s_vizRedY[i], 0xA00000FFu);
+        }
+        for (int i = 0; i < s_vizLiveN; ++i) {
+            outline(s_vizLiveX[i], s_vizLiveY[i], 0xC000FF00u);
+        }
+        for (int i = 0; i < s_vizCoreN; ++i) {
+            coreBlock(s_vizCoreX[i], s_vizCoreY[i], 0x9000FF00u);
+        }
+        for (int i = 0; i < s_vizChestN; ++i) {
+            outline(s_vizChestX[i], s_vizChestY[i], 0xE000FFFFu);
+            coreBlock(s_vizChestX[i], s_vizChestY[i], 0xB000FFFFu);
+        }
+        if (s_vizDraws < 0x7FFFFFFF) {
+            ++s_vizDraws;
+        }
+    }
+
+    /* v778: draw the tractor's work-range tiles with the game's OWN tool-hit
+     * marker -- the red square at Cursors.png (448,128), 64x64.  That is
+     * source rect 29 in getSourceRectForStandardTileSheet(mouseCursors, 29),
+     * the exact sprite Farmer.Draw uses for "Always Show Tool Hit Location".
+     * The v776 hand-tinted green frames were not the vanilla look (the user
+     * called them a plain colour, not the game's indicator).  Only while OUR
+     * tractor is mounted; raw static reads only, no managed allocations. */
+    void DrawTractorRange(void* batch) {
+        if (batch == nullptr || !Plausible(batch)) {
+            return;
+        }
+        if (g_tractorOn == 0u) {
+            return;
+        }
+        /* v780: the hidden step keeps the 3x3 work range but suppresses the
+         * grid entirely. */
+        if ((s_tractorRangeIdx & 3u) == 3u) {
+            return;
+        }
+        void* pl = reinterpret_cast<void* (*)(void*)>(g_base + kGetPlayerOff)(nullptr);
+        if (pl == nullptr || !Plausible(pl)) {
+            return;
+        }
+        void* mountRef = *reinterpret_cast<void**>(
+            static_cast<char*>(pl) + kFarmerNetMountOff);
+        if (mountRef == nullptr || !Plausible(mountRef)) {
+            return;
+        }
+        void* horse = *reinterpret_cast<void**>(
+            static_cast<char*>(mountRef) + kNetValueOff2);
+        if (!IsOurTractor(horse)) {
+            return;
+        }
+        void* vp = reinterpret_cast<void*>(g_base + kViewportOff);
+        void* uivp = reinterpret_cast<void*>(g_base + kUiViewportOff);
+        if (!RangeReadable(vp, 16u) || !RangeReadable(uivp, 16u)) {
+            return;
+        }
+        const int vx = *reinterpret_cast<int*>(vp);
+        const int vy = *reinterpret_cast<int*>(static_cast<char*>(vp) + 4);
+        const int vw = *reinterpret_cast<int*>(static_cast<char*>(vp) + 8);
+        const int uw = *reinterpret_cast<int*>(static_cast<char*>(uivp) + 8);
+        if (vw <= 0 || uw <= 0) {
+            return;
+        }
+        void* cursors = *reinterpret_cast<void**>(g_base + kMouseCursorsOff);
+        if (cursors == nullptr || !Plausible(cursors)) {
+            return;
+        }
+        const float scale = static_cast<float>(uw) / static_cast<float>(vw);
+        const int side = static_cast<int>(64.0f * scale + 0.5f);
+        if (side < 4 || side > 512) {
+            return;
+        }
+        const int tx = reinterpret_cast<GetTileFn>(g_base + kGetTileXOff)(pl);
+        const int ty = reinterpret_cast<GetTileFn>(g_base + kGetTileYOff)(pl);
+        const int rad = TractorRadius();
+        auto drawSprite = reinterpret_cast<DrawSpriteFn>(g_base + kDrawSpriteOff);
+        /* Cursors.png is 704 wide, so tile 29 of the standard 64x64 sheet is
+         * (29*64 % 704, 29*64 / 704 * 64) = (448,128): the red tile marker
+         * listed on the modding wiki and used by Farmer.Draw in the game. */
+        NullableRect src{};
+        src.x = 448;
+        src.y = 128;
+        src.w = 64;
+        src.h = 64;
+        src.present = 1;
+        for (int dy = -rad; dy <= rad; ++dy) {
+            for (int dx = -rad; dx <= rad; ++dx) {
+                const float wx = static_cast<float>(tx + dx) * 64.0f;
+                const float wy = static_cast<float>(ty + dy) * 64.0f;
+                const int sx = static_cast<int>((wx - static_cast<float>(vx)) * scale);
+                const int sy = static_cast<int>((wy - static_cast<float>(vy)) * scale);
+                const u64 xy = (static_cast<u64>(static_cast<u32>(sy)) << 32) |
+                               static_cast<u32>(sx);
+                const u64 wh = (static_cast<u64>(static_cast<u32>(side)) << 32) |
+                               static_cast<u32>(side);
+                drawSprite(batch, cursors, xy, wh, &src, 0xFFFFFFFFu,
+                           0.0f, 0.0f, 0.0f, 1.0f, 0);
+            }
+        }
+    }
+
     void HookDrawHud(void* self) {
 
         HIT_NO_WORLD(drawhud);
-        if (kStageTrace) {
-            sdlog::LineForce("st d0 f=%u a=%u", s_stFrame, s_worldAlive);
-        }
         const bool hasWorld = WorldIsRunning();
         /* v637: this only needs to run while the startup-preference snapshot is
          * still being taken, plus any time a world exists.
@@ -29231,6 +32827,7 @@ namespace {
             return;
         }
         MaybeGrowBackpack();
+        ProbeItemsList();
 
         /* The checkbox needs no syncing from us any more: with whichOption =
          * kOptIndex the ctor reads Options+0x24 into the box and
@@ -29295,12 +32892,12 @@ namespace {
                               12u)) {
                 char16_t* lp = reinterpret_cast<char16_t*>(
                     reinterpret_cast<unsigned char*>(label) + 0x14);
-                lp[0] = u'\u52A8';   /* 动 */
-                lp[1] = u'\u753B';   /* 画 */
-                lp[2] = u'\u52A0';   /* 加 */
-                lp[3] = u'\u901F';   /* 速 */
+                lp[0] = u'\u52A8';   /* ??*/
+                lp[1] = u'\u753B';   /* ??*/
+                lp[2] = u'\u52A0';   /* ??*/
+                lp[3] = u'\u901F';   /* ??*/
                 lp[4] = u'2';
-                lp[5] = u'\u500D';   /* 倍 */
+                lp[5] = u'\u500D';   /* ??*/
                 auto makeElem2 = reinterpret_cast<void* (*)(void*, void*, int,
                                                             int, int)>(
                     g_base + 0x17F6780);
@@ -29392,11 +32989,12 @@ namespace {
             /* v454: the machine label is a separate feature (no switch of its own
              * yet -- the preferences int has no free bit left). */
             DrawMachineLabel(*reinterpret_cast<void**>(g_base + kGame1SpriteBatchOff));
+            /* v734: scythe-held connection overlay. */
+            DrawConnViz(*reinterpret_cast<void**>(g_base + kGame1SpriteBatchOff));
+            /* v776: tractor work-range grid, only while mounted. */
+            DrawTractorRange(*reinterpret_cast<void**>(g_base + kGame1SpriteBatchOff));
         }
         s_origDrawHud(self);
-        if (kStageTrace) {
-            sdlog::LineForce("st d1 f=%u", s_stFrame);
-        }
         if (kDiagNoDraw) {
             return;
         }
@@ -29590,7 +33188,7 @@ namespace {
         /* Vertical placement.  The calendar is the case that matters: while a
          * birthday cell is hovered, Billboard.draw calls
          * `drawHoverText(b, hoverText, dialogueFont)` with the default offsets,
-         * i.e. the game's own "X的生日" panel sits exactly AT the cursor and is
+         * i.e. the game's own "X的生?? panel sits exactly AT the cursor and is
          * about 150x60.  Anything drawn at cursor+24 lands on top of it.
          *
          * So when the caller says so, go above the cursor first -- the game's
@@ -29763,7 +33361,16 @@ namespace {
         if (s_origSocialDraw != nullptr) {
             s_origSocialDraw(self, batch);
         }
-        if (s_worldAlive == 0) {
+        /* v660: s_worldAlive is 0 while ANY menu is open -- and the social page
+         * IS a menu, so this gate fired on every frame the page was on screen.
+         * The gift tooltip therefore never drew at all, which is exactly the
+         * "好感度页靸?显示NPC喜爱物品" report (issue #4).  This is the third
+         * and fourth instance of the same mis-kill v656 fixed in
+         * OptionsPageDraw and v659 fixed in the two map draw hooks: the update
+         * hook clears s_worldAlive for every menu, so no draw hook that runs
+         * *inside* a menu may use it.  Ask WorldLoadedForDraw() instead -- it
+         * answers false only at the title screen or before a save. */
+        if (!WorldLoadedForDraw()) {
             return;
         }
         if (!kGiftHint || g_giftOn == 0) {
@@ -29861,7 +33468,11 @@ namespace {
         if (s_origBillboardDraw != nullptr) {
             s_origBillboardDraw(self, batch);
         }
-        if (s_worldAlive == 0) {
+        /* v660: same mis-kill as HookSocialDraw above -- the billboard/calendar
+         * is a menu, s_worldAlive is 0 for its whole lifetime, and the birthday
+         * gift tooltip never drew.  WorldLoadedForDraw() is the gate both draw
+         * hooks can share (v659). */
+        if (!WorldLoadedForDraw()) {
             return;
         }
         if (s_calDay < 1 || s_calDay > 28 || s_wxValid == 0) {
@@ -29920,9 +33531,43 @@ extern "C" void exl_main(void* x0, void* x1) {
     (void)x0;
     (void)x1;
 
-    /* v648: publish the ring magic before the first LOGF, so an overlay that
-     * attaches while the game is still booting can already find and export it. */
-    ringlog::Init(kBuildNo);
+
+    /* v685: PROOF-OF-LIFE, written before anything that can block.
+     *
+     * A ring found on the card with seq == 0 means Init() ran (the magic is
+     * there) but not one Append() ever completed.  Between Init and the first
+     * LOGM below there is exactly one thing that could stall: the argument
+     * evaluation of dbglog_probe(), i.e. svcOutputDebugString.  That made the
+     * boot sequence the prime suspect for "no thread was created and it still
+     * hung before a world".
+     *
+     * This line is a plain vsnprintf into .bss -- no SVC, no service, no
+     * lock beyond the ring's own spin.  If it is missing from the next export,
+     * the stall is in Init itself; if it is present but 'probe begin' is not,
+     * svcOutputDebugString is the one that never returns. */
+
+    /* v675: does this process accept svcOutputDebugString at all?  rc=0 is the
+     * whole file channel working; anything else (0xF001 = not permitted) means
+     * the npdm lacks the debug bit and the card will stay empty no matter how
+     * much we log.  Recorded in the RAM ring and, if allowed, on the card too.
+     *
+     * v685: split in two so the ring records that we were about to call it. */
+
+    /* v678: the watchdog thread is deliberately NOT created here.  A bare
+     * svcCreateThread during SaltySD's load sequence is exactly what hung
+     * v677 twice on the Nintendo splash.  It now starts from wd::Kick(), on
+     * the 120th frame of a real world.  See namespace wd. */
+
+    /* S0：游戏进程内到底能不能拿??16 MiB CodeMemory??     *
+     * 这是唸????Eden 和独??NRO（p0g4b）都回答不了的问题??它价?的是
+     * 空进程，狍? 3285 MB，与《星露谷》进程的内存布局和配额完全是两回事??     * 后面?有托管相关的设?都压在这中?案上，所以先单独测它??     *
+     * ??create + close：不写内存?不??fs、不碰游戏??时仍??rtld 初???     * 阶?，fs 会话??v648 的结论一律不能开，所以结果只留在 RAM，等世界
+     * 存活且稳定后??EnsureSettings 那条跾??起落盘??*/
+    /* v667: 早期探针恢?。只??svcGetInfo + 地址空间预留，不做映射?不??fs??*/
+    /* v721: S0 probe worker DISABLED for the same reason as S1a -- it is a
+     * second ringlog writer on a bare svcCreateThread at priority 0x3B, and
+     * contention on g_ringLock is what stops the frame on hardware. */
+    (void)0;
 
     /* Volatile stores: they keep g_timeRequest alive through --gc-sections
      * (nothing else references it yet) and put the slot in a known state. */
@@ -29997,6 +33642,14 @@ extern "C" void exl_main(void* x0, void* x1) {
         { 0x015DCBC0u, 0x6DBC23E9u, 0xA9017BFDu },
         { 0x015FD310u, 0xD10243FFu, 0xFD0023EAu },
         { 0x017981F0u, 0xA9BE7BFDu, 0xA9014FF4u },
+        { 0x072221FCu, 0xA9BF7BFDu, 0x910003FDu },
+        { 0x0720A260u, 0xD10243FFu, 0xA9037BFDu },
+        { 0x070A9C34u, 0xD100C3FFu, 0xA9017BFDu },
+        { 0x013C04C0u, 0xA9BB7BFDu, 0xA90167FAu },
+        { 0x07215FA8u, 0xA9BF7BFDu, 0x910003FDu },
+        { 0x071FE2E0u, 0xA9BF7BFDu, 0x910003FDu },
+        { 0x07201350u, 0xA9BF7BFDu, 0x910003FDu },
+        { 0x0724A658u, 0xA9BF7BFDu, 0x910003FDu },
         { 0x01797E00u, 0xA9BE7BFDu, 0xA9014FF4u },
         { 0x01797FB0u, 0xD10083FFu, 0xA9017BFDu },
         { 0x0147BDE0u, 0xD10643FFu, 0xFD007BEEu },
@@ -30026,6 +33679,11 @@ extern "C" void exl_main(void* x0, void* x1) {
         { 0x01400090u, 0x39429008u, 0x34000088u },
         { 0x014888D0u, 0x6DB63BEFu, 0x6D0133EDu },
         { 0x01440570u, 0xF005A8C8u, 0x912D4108u },
+        { 0x01971230u, 0xA9BC7BFDu, 0xF9000BF7u },
+        { 0x0169C220u, 0xD10083FFu, 0xA9017BFDu },
+        { 0x014D79D0u, 0xD101C3FFu, 0xA9017BFDu },
+        { 0x00000ACCu, 0xA9BD7BFDu, 0xF9000BF5u },
+        { 0x01B369B0u, 0xA9BE7BFDu, 0xF9000BF3u },
         { 0x015182D0u, 0x6DB63BEFu, 0x6D0133EDu },
         { 0x017786A0u, 0xA9BB7BFDu, 0xF9000BF9u },
         { 0x01A80AB0u, 0xA9BD7BFDu, 0xF9000BF5u },
@@ -30080,6 +33738,32 @@ extern "C" void exl_main(void* x0, void* x1) {
         HOOKF(base + kGameMenuUpdateOff, &HookGameMenuUpdate, true));
     LOGF("tab: GameMenu.update hook installed, trampoline %p",
          reinterpret_cast<void*>(s_origGameMenuUpdate));
+
+    s_origMenuInvUpdate = HOOKF(base + kMenuWithInvUpdateOff, &HookMenuInvUpdate, true);
+    LOGF("bag48: MenuWithInventory.update hook installed, trampoline %p",
+         reinterpret_cast<void*>(s_origMenuInvUpdate));
+
+    s_origInvMenuCtor = HOOKF(base + 0x720A260ull, &HookInvMenuCtor, true);
+    LOGF("bag48: InventoryMenu.ctor hook installed, trampoline %p",
+         reinterpret_cast<void*>(s_origInvMenuCtor));
+
+    s_origFarmerDayUpdate = HOOKF(base + 0x70A9C34ull, &HookFarmerDayUpdate, true);
+    LOGF("bag48: Farmer.dayupdate hook installed, trampoline %p",
+         reinterpret_cast<void*>(s_origFarmerDayUpdate));
+
+    s_origShiftToolbar = HOOKF(base + 0x13C04C0ull, &HookShiftToolbar, true);
+    LOGF("bag48: Farmer.shiftToolbar hook installed, trampoline %p",
+         reinterpret_cast<void*>(s_origShiftToolbar));
+
+    s_origJunimoNoteUpdate = HOOKF(base + 0x7215FA8ull, &HookJunimoNoteUpdate, true);
+    s_origForgeUpdate = HOOKF(base + 0x71FE2E0ull, &HookForgeUpdate, true);
+    s_origGeodeUpdate = HOOKF(base + 0x7201350ull, &HookGeodeUpdate, true);
+    s_origTailorUpdate = HOOKF(base + 0x724A658ull, &HookTailorUpdate, true);
+    LOGF("bag48: menu update hooks junimo=%p forge=%p geode=%p tailor=%p",
+         reinterpret_cast<void*>(s_origJunimoNoteUpdate),
+         reinterpret_cast<void*>(s_origForgeUpdate),
+         reinterpret_cast<void*>(s_origGeodeUpdate),
+         reinterpret_cast<void*>(s_origTailorUpdate));
 
     s_origTabNumFromName = reinterpret_cast<int (*)(void*, void*)>(
         HOOKF(base + kTabNumFromNameOff, &HookTabNumFromName, true));
@@ -30145,10 +33829,13 @@ extern "C" void exl_main(void* x0, void* x1) {
         static const uintptr_t kIslandOff[4] = {
             SDV_OFF(kIsland0, 0x1650400u), SDV_OFF(kIsland1, 0x1654C10u),
             SDV_OFF(kIsland2, 0x165DCC0u), SDV_OFF(kIsland3, 0x1668B60u)};
+        static IslandCheckActionFn kIslandCb[4] = {
+            &HookIslandCheck0, &HookIslandCheck1,
+            &HookIslandCheck2, &HookIslandCheck3};
         for (int i = 0; i < 4; i++) {
             s_origIslandCheck[i] =
                 reinterpret_cast<IslandCheckActionFn>(HOOKF(
-                    base + kIslandOff[i], &HookIslandCheckAction, true));
+                    base + kIslandOff[i], kIslandCb[i], true));
             LOGF("tractor: island checkAction %d hook %p", i,
                  reinterpret_cast<void*>(s_origIslandCheck[i]));
         }
@@ -30263,6 +33950,49 @@ extern "C" void exl_main(void* x0, void* x1) {
     LOGF("stage2: hook installed, trampoline %p, slot %p",
          reinterpret_cast<void*>(s_origGetPlayer),
          reinterpret_cast<void*>(base + kPlayerSlotOff));
+
+    /* v786: crash fix, not a probe -- a wand injected into the save has a null
+     * Tool.lastUser and Wand::wandWarpForReal dereferences it unguarded.
+     * See the note on kWandWarpRealOff. */
+    s_origWandWarpReal = reinterpret_cast<WandWarpRealFn>(
+        HOOKF(base + kWandWarpRealOff, &HookWandWarpReal, true));
+    LOGF("v786: wandWarpForReal hooked, trampoline %p",
+         reinterpret_cast<void*>(s_origWandWarpReal));
+
+    /* v791: Ginger Island Field Office -- grow its box by 64 so the fourth
+     * inventory row stops landing on the bottom border.  Installed here, with
+     * the other always-on hooks, because the menu can be opened at any time. */
+    s_origFieldOfficeCtor = reinterpret_cast<FieldOfficeCtorFn>(
+        HOOKF(base + kFieldOfficeCtorOff, &HookFieldOfficeCtor, true));
+    LOGF("v791: FieldOfficeMenu ctor hooked, trampoline %p",
+         reinterpret_cast<void*>(s_origFieldOfficeCtor));
+
+    /* v700: FarmerCollection+Enumerator::MoveNext.  Installed after get_player
+     * so a failed trampoline here cannot take the probe down with it. */
+    s_origMoveNext = reinterpret_cast<MoveNextFn>(
+        HOOKF(base + SDV_OFF(kMoveNextOff, 0x1971230u), &HookMoveNext, true));
+    LOGF("v700: farmer MoveNext hooked, trampoline %p",
+         reinterpret_cast<void*>(s_origMoveNext));
+
+    /* v704: the type test that always fails, and the tile loop after it. */
+    s_origIsGenLevel = reinterpret_cast<BoolFn>(
+        HOOKF(base + 0x169C220ull, &HookIsGenLevel, true));
+    LOGF("v704: IsGeneratedLevel hooked, trampoline %p",
+         reinterpret_cast<void*>(s_origIsGenLevel));
+
+    s_origIcw = reinterpret_cast<void* (*)(void*, void*, void*, void*)>(
+        HOOKF(base + 0x14D79D0ull, &HookIcw, true));
+    LOGF("v706: isCollidingWithWarp hooked, trampoline %p",
+         reinterpret_cast<void*>(s_origIcw));
+    s_origCast = reinterpret_cast<PtrFn2>(
+        HOOKF(base + 0xACCull, &HookCast, true));
+    LOGF("v704: castclass 0xACC hooked, trampoline %p",
+         reinterpret_cast<void*>(s_origCast));
+
+    s_origTileMoveNext = reinterpret_cast<BoolFn>(
+        HOOKF(base + 0x1B369B0ull, &HookTileMoveNext, true));
+    LOGF("v704: TileCollisionCollection MoveNext hooked, trampoline %p",
+         reinterpret_cast<void*>(s_origTileMoveNext));
 
     /* v328: the 48-slot tier gets its own price and its own wording.  Three
      * hooks, each installs on its own so one missing trampoline only disables

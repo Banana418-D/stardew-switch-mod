@@ -152,7 +152,7 @@ constexpr u64 kTitleId     = 0x0100E65002BB8000ULL;   // Stardew Valley
 // movz/movk pair instead of landing in .rodata, which makes "did this build
 // pick up my version string?" impossible to answer with strings(1).
 constexpr const char* kBuild = "v1.1.8";
-constexpr int         kBuildSeq = 36;  // 6-7 = v1.0.1, 8-9 = v1.0.2, 10-11 = v1.0.3, 12-13 = v1.0.4, 14-15 = v1.0.5, 16-17 = v1.0.6, 18-19 = v1.0.7, 20-21 = v1.0.8, 22-23 = v1.0.9, 24-25 = v1.1.0, 26-27 = v1.1.1, 28-29 = v1.1.2, 30-31 = v1.1.3, 32 = v1.1.4 (mod RAM log export), 33 = v1.1.5 (no worker thread), 34 = v1.1.6 (sessions counted and released), 36 = v1.1.8 (mod-log export removed; sdv_logd owns it), ...
+constexpr int         kBuildSeq = 61;  // 61 = b60 plus: removed the read-only walk-speed/auto-fish row and all their dead code; cheat files no longer carry those patches either. Item registries unchanged.
 // One round of "record the memory layout, touch nothing".  Flip to false once the
 // chain under 0x0BB90280 is understood.
 constexpr bool kDiagOnly = false;
@@ -1268,8 +1268,6 @@ void setAllRecipes(bool on, bool force = false);
 void setAllCollections(bool on, bool force = false);
 void setOneHitKill(bool on, bool force = false);
 void setAutoWater(bool on, bool force = false);
-void setSpeed(int idx, bool force = false);
-void setAutoFish(bool on, bool force = false);
 void setStamina(bool on, bool force = false);
 void setGather(int idx, bool force = false);
 void setGatherLock(bool on, bool force = false);
@@ -1281,10 +1279,8 @@ struct SdvConfig {
     bool autoWater  = false;
     bool allRecipes = false;
     bool allCollections = false;
-    // Enhancements taken over from the cheat file.  speed/gather are indices
-    // into their level tables, so 0 means "original" for both.
-    int  speed      = 0;
-    bool autoFish   = false;
+    // Enhancements taken over from the cheat file.  gather is an index into
+    // its level table, so 0 means "original".
     bool stamina    = false;
     int  gather     = 0;
     bool gatherLock = false;
@@ -1310,11 +1306,8 @@ SdvConfig gCfg;
 // to write, the overlay could not correct it.  Writing the original word back
 // costs two stores and makes the switches describe reality.
 void applySavedConfig() {
-    // Speed and auto-fish are NOT here any more: they are static code patches,
-    // so they live in the cheat file and Atmosphère applies them at process
-    // start.  Leaving them here would undo the cheat file the moment the menu
-    // opens -- exactly the "menu says off, reality says patched" failure this
-    // function was written to prevent, just pointing the other way.
+    // Walk speed and auto-fish are gone entirely: no UI row, no config fields,
+    // no patch sites.  The cheat file no longer carries them either.
     const bool anyOn = gCfg.oneHitKill || gCfg.autoWater ||
                        gCfg.allRecipes || gCfg.allCollections ||
                        gCfg.stamina ||
@@ -1360,12 +1353,11 @@ void applySavedConfig() {
     // about any one of them, so put the connection status back.
     setStatus("已连接");
     logLine("config enforced on menu open (one_hit=%d water=%d recipe=%d coll=%d "
-            "speed=%d fish=%d stam=%d gather=%d lock=%d can=%d money=%u lock=%d)",
+            "stam=%d gather=%d lock=%d can=%d money=%u lock=%d)",
             (int)gCfg.oneHitKill, (int)gCfg.autoWater,
             (int)gCfg.allRecipes, (int)gCfg.allCollections,
-            gCfg.speed, (int)gCfg.autoFish, (int)gCfg.stamina,
-            gCfg.gather, (int)gCfg.gatherLock, (int)gCfg.waterCan,
-            (unsigned)gCfg.money, (int)gCfg.moneyLock);
+            (int)gCfg.stamina, gCfg.gather, (int)gCfg.gatherLock,
+            (int)gCfg.waterCan, (unsigned)gCfg.money, (int)gCfg.moneyLock);
     // After the patches are applied, never before: a config that says "on" is
     // *supposed* to disagree with memory until this function has finished.
     checkToggleConsistency();
@@ -1540,73 +1532,6 @@ bool applyGroup(const WordPatch* sites, int n, bool on, const char* tag) {
     return true;
 }
 
-// Walk speed.  The constant is a mov/movk pair, so switching levels has to write
-// both halves -- a stale movk from the previous level yields a speed nobody
-// asked for.  Level 0 is the pair the cheat restores, i.e. no patch at all.
-struct SpeedLevel { const char* name; u32 lo; u32 hi; };
-constexpr SpeedLevel kSpeedLevels[] = {
-    { "1x", 0x52856048u, 0x72A7B0E8u },
-    { "2x", 0x52856048u, 0x72A7C0E8u },
-    { "3x", 0x52981068u, 0x72A7C948u },
-    { "4x", 0x52856048u, 0x72A7D0E8u },
-    { "8x", 0x52856048u, 0x72A7E0E8u },
-};
-constexpr int kSpeedCount = 5;
-constexpr u64 kWalkLoOff = 0x13DA0BCULL;
-constexpr u64 kWalkHiOff = 0x13DA0C0ULL;
-int gSpeed = 0;
-
-void setSpeed(int idx, bool force) {
-    if (idx < 0 || idx >= kSpeedCount) idx = 0;
-    if (!force && idx == gSpeed) return;
-    u32 lo = 0, hi = 0;
-    if (!peek(kWalkLoOff, &lo, sizeof(lo)) || !peek(kWalkHiOff, &hi, sizeof(hi))) {
-        setStatus("读取失败");
-        return;
-    }
-    bool loKnown = false, hiKnown = false;
-    for (int i = 0; i < kSpeedCount; ++i) {
-        if (lo == kSpeedLevels[i].lo) loKnown = true;
-        if (hi == kSpeedLevels[i].hi) hiKnown = true;
-    }
-    if (!loKnown || !hiKnown) {
-        logError("speed: unexpected %08X/%08X, refusing", (unsigned)lo, (unsigned)hi);
-        setStatus("补丁点不符");
-        return;
-    }
-    const u32 nlo = kSpeedLevels[idx].lo, nhi = kSpeedLevels[idx].hi;
-    if (!poke(kWalkLoOff, &nlo, sizeof(nlo)) || !poke(kWalkHiOff, &nhi, sizeof(nhi))) {
-        setStatus("写入失败");
-        return;
-    }
-    gSpeed = idx;
-    logLine("speed -> %s (%08X/%08X)", kSpeedLevels[idx].name, (unsigned)nlo, (unsigned)nhi);
-    setStatus(idx == 0 ? "速度 原版" : "速度 已改");
-}
-
-// Fishing.  Sixteen words: four loads redirected at the bobber state, four
-// constants, two branches nop'd out, plus the two that gate the minigame.  It is
-// all or nothing -- a partial write leaves the minigame reachable but broken.
-constexpr WordPatch kFishSites[] = {
-    { 0x1729248ULL, 0x52824DE8u, 0x529AE148u },
-    { 0x172924CULL, 0x72A76068u, 0x72A79468u },
-    { 0x1728960ULL, 0x3942F268u, 0xB940CA68u },
-    { 0x1728974ULL, 0x3942F268u, 0xB940CA68u },
-    { 0x17289C0ULL, 0x3942F268u, 0xB940CA68u },
-    { 0x1728B48ULL, 0x3942F268u, 0xB940CA68u },
-    { 0x17289E8ULL, 0x52933348u, 0x529851E8u },
-    { 0x17289ECULL, 0x72A7D328u, 0x72A79EA8u },
-    { 0x17289F8ULL, 0x52933348u, 0x529851E8u },
-    { 0x17289FCULL, 0x72A7E328u, 0x72A7AEA8u },
-    { 0x1728A78ULL, 0x529999A8u, 0x52800008u },
-    { 0x1728A7CULL, 0x72A7C988u, 0x72A7E008u },
-    { 0x1728A90ULL, 0x529999A8u, 0x52800008u },
-    { 0x1728A94ULL, 0x72B7C988u, 0x72B7E008u },
-    { 0x1728A28ULL, 0x54000940u, 0xD503201Fu },
-    { 0x1728A3CULL, 0x540008ABu, 0xD503201Fu },
-};
-constexpr int kFishCount = (int)(sizeof(kFishSites) / sizeof(kFishSites[0]));
-
 // Stamina.  "不减" is done on the setter, not on the getter.
 //
 // The getter returns a FLOAT:
@@ -1644,14 +1569,7 @@ int gGather = 0;
 constexpr WordPatch kLockSites[] = { { 0x15B0408ULL, 0xB9406AD7u, 0x52807CF7u } };
 constexpr WordPatch kCanSites[]  = { { 0x1B67F8CULL, 0xB9406909u, 0x52800789u } };
 
-bool gAutoFish = false, gStamina = false, gGatherLock = false, gWaterCan = false;
-
-void setAutoFish(bool on, bool force) {
-    if (!force && on == gAutoFish) return;
-    if (!applyGroup(kFishSites, kFishCount, on, "auto-fish")) { setStatus("钓鱼补丁失败"); return; }
-    gAutoFish = on;
-    setStatus(on ? "钓鱼 已开" : "钓鱼 已关");
-}
+bool gStamina = false, gGatherLock = false, gWaterCan = false;
 
 void setStamina(bool on, bool force) {
     if (!force && on == gStamina) return;
@@ -1740,26 +1658,18 @@ void checkToggleConsistency() {
     const bool recipeOn = wRecipe == kRecipeGateNop;
     const bool collOn   = wColl   == kCollectTrue;
 
-    // The six group patches, the two index patches and the money cave were all
-    // added after this check was written, and for two builds the log announced
-    // "memory and config agree" having compared four switches out of eleven.
+    // The group patches, the index patch and the money cave were all added
+    // after this check was written, and for two builds the log announced
+    // "memory and config agree" having compared four switches out of nine.
     // A report covering a third of the switches is worse than none: it is the
     // line people quote back when something is clearly wrong.
-    const int fishS = groupState(kFishSites, kFishCount);
     const int stamS = groupState(kStaminaSites, kStaminaCount);
     const int lockS = groupState(kLockSites, 1);
     const int canS  = groupState(kCanSites, 1);
 
-    u32 wLo = 0, wHi = 0, wGather = 0;
-    peek(kWalkLoOff, &wLo, sizeof(wLo));
-    peek(kWalkHiOff, &wHi, sizeof(wHi));
+    u32 wGather = 0;
     peek(kGatherOff, &wGather, sizeof(wGather));
-    int speedIdx = -1, gatherIdx = -1;
-    for (int i = 0; i < kSpeedCount; ++i)
-        if (wLo == kSpeedLevels[i].lo && wHi == kSpeedLevels[i].hi) {
-            speedIdx = i;
-            break;
-        }
+    int gatherIdx = -1;
     for (int i = 0; i < kGatherCount; ++i)
         if (wGather == kGatherWords[i]) {
             gatherIdx = i;
@@ -1782,18 +1692,16 @@ void checkToggleConsistency() {
     if (bad) {
         logError("toggles: memory/config disagree"
                  " dmg=%d/%d water=%d/%d recipe=%d/%d coll=%d/%d"
-                 " spd=%d/%d fish=%d/%d stam=%d/%d gath=%d/%d"
-                 " lock=%d/%d can=%d/%d money=%d/%d",
+                 " stam=%d/%d gath=%d/%d lock=%d/%d can=%d/%d money=%d/%d",
                  (int)dmgOn, (int)gCfg.oneHitKill, (int)waterOn, (int)gCfg.autoWater,
                  (int)recipeOn, (int)gCfg.allRecipes,
                  (int)collOn, (int)gCfg.allCollections,
-                 speedIdx, gCfg.speed, fishS, (int)gCfg.autoFish,
                  stamS, (int)gCfg.stamina, gatherIdx, gCfg.gather,
                  lockS, (int)gCfg.gatherLock, canS, (int)gCfg.waterCan,
                  (int)moneyOn, (int)(gCfg.money != 0 && gCfg.moneyLock));
         return;
     }
-    logLine("toggles: memory and config agree (all 11 switches)");
+    logLine("toggles: memory and config agree (all 9 switches)");
 }
 
 // Set once the saved switches have been written back for the current handle.
@@ -2418,13 +2326,12 @@ void saveConfig() {
     FILE* f = std::fopen(kCfgPath, "w");
     if (!f) return;
     std::fprintf(f, "amount=%u\nquality=%u\nquery=%s\none_hit=%d\nauto_water=%d\nall_recipes=%d\nall_collections=%d\n"
-                    "speed=%d\nauto_fish=%d\nstamina=%d\ngather=%d\ngather_lock=%d\nwater_can=%d\nmoney=%u\nmoney_lock=%d\n",
+                    "stamina=%d\ngather=%d\ngather_lock=%d\nwater_can=%d\nmoney=%u\nmoney_lock=%d\n",
                  (unsigned)gAmount, (unsigned)gQuality, gQuery,
                  (int)gCfg.oneHitKill, (int)gCfg.autoWater, (int)gCfg.allRecipes,
                  (int)gCfg.allCollections,
-                 gCfg.speed, (int)gCfg.autoFish, (int)gCfg.stamina,
-                 gCfg.gather, (int)gCfg.gatherLock, (int)gCfg.waterCan,
-                 (unsigned)gCfg.money, (int)gCfg.moneyLock);
+                 (int)gCfg.stamina, gCfg.gather, (int)gCfg.gatherLock,
+                 (int)gCfg.waterCan, (unsigned)gCfg.money, (int)gCfg.moneyLock);
     std::fclose(f);
 }
 
@@ -2463,11 +2370,6 @@ void loadConfig() {
             gCfg.allRecipes = std::atoi(line + 12) != 0;
         } else if (std::strncmp(line, "all_collections=", 16) == 0) {
             gCfg.allCollections = std::atoi(line + 16) != 0;
-        } else if (std::strncmp(line, "speed=", 6) == 0) {
-            const int want = std::atoi(line + 6);
-            if (want >= 0 && want < kSpeedCount) gCfg.speed = want;
-        } else if (std::strncmp(line, "auto_fish=", 10) == 0) {
-            gCfg.autoFish = std::atoi(line + 10) != 0;
         } else if (std::strncmp(line, "stamina=", 8) == 0) {
             gCfg.stamina = std::atoi(line + 8) != 0;
         } else if (std::strncmp(line, "gather=", 7) == 0) {
@@ -2513,15 +2415,18 @@ void cycleQuality(int dir) {
     saveConfig();
 }
 
-// L / R / Y.  One implementation for both pages: the two used to be separate
-// ideas (track bars here, shortcut keys there) and that is exactly the kind of
-// duplication that ends up out of sync.  Returns true when something changed, so
-// the caller knows to repaint its status line.
+// D-pad left/right and X.  One implementation for both pages: the two used to
+// be separate ideas (track bars here, shortcut keys there) and that is exactly
+// the kind of duplication that ends up out of sync.  L/R/Y used to sit here,
+// but Ultrahand binds L/R (jump to top/bottom) and Y (overlay settings), so one
+// press acted twice no matter what this function returned -- D-pad left/right
+// are free in its list, and X is used for nothing we need.
+// Returns true when something changed, so the caller knows to repaint its status line.
 bool handleSettingKeys(u64 keysDown) {
     bool changed = false;
-    if (keysDown & HidNpadButton_L) { cycleAmount(-1); changed = true; }
-    if (keysDown & HidNpadButton_R) { cycleAmount(1);  changed = true; }
-    if (keysDown & HidNpadButton_Y) { cycleQuality(1); changed = true; }
+    if (keysDown & HidNpadButton_Left)  { cycleAmount(-1); changed = true; }
+    if (keysDown & HidNpadButton_Right) { cycleAmount(1);  changed = true; }
+    if (keysDown & HidNpadButton_X)     { cycleQuality(1); changed = true; }
     if (changed) logLine("settings %s", settingsText().c_str());
     return changed;
 }
@@ -2862,8 +2767,10 @@ bool SearchGui::handleInput(u64 keysDown, u64, const HidTouchState&,
     // walk the quality ladder.
     if (mShown) return false;
 
-    if (handleSettingKeys(keysDown))
+    if (handleSettingKeys(keysDown)) {
         mFrame->setSubtitle(subtitle());
+        return true;   /* consume, or Ultrahand's list jumps too */
+    }
     return false;
 }
 
@@ -3256,13 +3163,8 @@ public:
 
         // Same reason as the toggles on the main page: changeTo() stacks frames,
         // so every row updates itself in place and one B returns to the game.
-        //
-        // Speed and auto-fish are gone from here on purpose.  Both are static
-        // code patches, and Atmosphère's cheat engine applies those at process
-        // start -- so they belong in the cheat file, where they work before
-        // this menu is ever opened.  A switch here would have to fight it.
-        list->addItem(new tsl::elm::ListItem("走路速度 / 自动钓鱼", "金手指控制"));
-
+        // Walk speed and auto-fish are gone for good: no row, no patch data,
+        // and the cheat file no longer carries them either.
         mStamina = new tsl::elm::ListItem("体力不减", gStamina ? "已开" : "已关");
         mStamina->setClickListener([this](u64 keys) {
             if (!(keys & HidNpadButton_A)) return false;
@@ -3377,9 +3279,7 @@ public:
         all->setClickListener([this](u64 keys) {
             if (!(keys & HidNpadButton_A)) return false;
             if (!attach()) return true;
-            setSpeed(0, true);
             setGather(0, true);
-            setAutoFish(false, true);
             setStamina(false, true);
             setGatherLock(false, true);
             setWaterCan(false, true);
@@ -3387,8 +3287,8 @@ public:
             setAutoWater(false, true);
             setAllRecipes(false, true);
             setAllCollections(false, true);
-            gCfg.speed = 0;      gCfg.gather = 0;
-            gCfg.autoFish = false; gCfg.stamina = false;
+            gCfg.gather = 0;
+            gCfg.stamina = false;
             gCfg.gatherLock = false; gCfg.waterCan = false;
             gCfg.oneHitKill = false; gCfg.autoWater = false;
             gCfg.allRecipes = false; gCfg.allCollections = false;
@@ -4094,7 +3994,7 @@ public:
         }
         if (mFrame) {
             const bool fresh = std::strcmp(gStatus, "未连接") == 0;
-            mFrame->setSubtitle(fresh ? "L/R 数量 · Y 品质" : gStatus);
+            mFrame->setSubtitle(fresh ? "←/→ 数量 · X 品质" : gStatus);
         }
 
         // Only refresh once a connection exists.  Calling attach() from here
@@ -4125,8 +4025,14 @@ public:
                      HidAnalogStickState, HidAnalogStickState) override {
         // Same bindings as the result page, so they only have to be learned once.
         // The row is re-read every frame in update(), so there is nothing to
-        // repaint here; returning false leaves B / the d-pad alone.
-        handleSettingKeys(keysDown);
+        // repaint here.
+        //
+        // Consume the keys we used.  Ultrahand's list also binds L and R
+        // ("jump to top / bottom"), and returning false handed the same press to
+        // it, so one tap changed the amount *and* scrolled the list.  Returning
+        // true marks the press handled and stops it there; B and the d-pad are
+        // untouched because we only claim the keys we actually acted on.
+        if (handleSettingKeys(keysDown)) return true;
         return false;
     }
 

@@ -78,6 +78,12 @@ export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
+# v668: s0probe.cpp used to be filtered out here -- with nothing building it in
+# its place.  The call from main.cpp then resolved to nothing and the linker
+# happily emitted an undefined symbol (this module links without
+# --no-undefined), so at frame 600 the probe call jumped into the void: the
+# game froze on the spot and the console stopped answering hbmenu.  Keep every
+# .cpp in the build; `nm | grep " U "` must report zero after linking.
 CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))

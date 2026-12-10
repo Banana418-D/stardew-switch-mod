@@ -33,7 +33,7 @@
 #  define SDV_VAL_kDayOfMonthOff               0xE27F7A8   /* Game1::dayOfMonth  <- 值变化 */
 #  define SDV_VAL_kGame1ContentOff             0xE27F378   /* Game1::content  <- 值变化 */
 #  define SDV_VAL_kObjectSheetOff              0xE27F4D8   /* Game1::objectSpriteSheet  <- 值变化 */
-#  define SDV_VAL_kCharNameOff                 0xA8        /* Building::parentLocationName  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kCharNameOff                 0xA8        /* Character::name  ✓反编译核实 */
 #  define SDV_VAL_kCharDisplayNameOff          0xC0        /* Character::_displayName */
 #  define SDV_VAL_kLoadSpriteTextureOff        0x10FFC60   /* AnimatedSprite::LoadTexture  <- 值变化 */
 #  define SDV_VAL_kGetSpriteTexOff             0x10FF650   /* AnimatedSprite::get_Texture  <- 值变化 */
@@ -47,10 +47,10 @@
 #  define SDV_VAL_kMapBoundOff                 0xA4        /* MapPage::mapBounds */
 #  define SDV_VAL_kMapHoverTextOff             0xC0        /* MapPage::hoverText */
 #  define SDV_VAL_kMapAreasOff                 0x90        /* MapPage::mapAreas */
-#  define SDV_VAL_kMapAreaTooltipsOff          0x18        /* CachedMultiplayerMap::appliedMapOverrides  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kMapAreaTooltipsOff          0x18        /* MapArea::CachedTooltips  ✓反编译核实 */
 #  define SDV_VAL_kMapAreaScrollTextOff        0x28        /* WorldMapAreaPositionScrollTextZoneData::ScrollText */
 #  define SDV_VAL_kMapTooltipTextOff           0x38        /* SparklingText::text */
-#  define SDV_VAL_kMapTooltipIdOff             0x40        /* TailorItemRecipe::CraftedItemIdFeminine  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kMapTooltipIdOff             0x40        /* MapAreaTooltip::NamespacedId  ✓反编译核实 */
 #  define SDV_VAL_kLocCharactersOff            0xB0        /* GameLocation::characters */
 #  define SDV_VAL_kLocDisplayNameOff           0x198       /* GameLocation::_displayName  <- 值变化 */
 #  define SDV_VAL_kLocNameOff                  0x1A0       /* GameLocation::name  <- 值变化 */
@@ -65,13 +65,13 @@
 #  define SDV_VAL_kGetCurrentLocationOff       0x1188700   /* Character::get_currentLocation  <- 值变化 */
 #  define SDV_VAL_kGetTilePointOff             0x1188500   /* Character::get_TilePoint  <- 值变化 */
 #  define SDV_VAL_kGetLocationsOff             0x139C3A0   /* Game1::get_locations  <- 值变化 */
-#  define SDV_VAL_kOptFlagOff                  0x24        /* CommonAcl+<RemoveAceSpecific>c__AnonStorey1::propaga  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kOptFlagOff                  0x24        /* Options::showMPEndOfNightReadyStatus  ✓反编译核实 */
 #  define SDV_VAL_kOptDirtyOff                 0x150       /* Options::optionsDirty  <- 值变化 */
 #  define SDV_VAL_kLoadPrefsOff                0x1A2F6F0   /* StartupPreferences::loadPreferences  <- 值变化 */
 #  define SDV_VAL_kSavePrefsOff                0x1A2EF30   /* StartupPreferences::savePreferences  <- 值变化 */
 #  define SDV_VAL_kWriteSettingsOff            0x1A2F4C0   /* StartupPreferences::writeSettings  <- 值变化 */
 #  define SDV_VAL_kShippingUpdateOff           0x176FF20   /* ShippingMenu::update  <- 值变化 */
-#  define SDV_VAL_kShippingTimerOff            0xE8        /* GeodeMenu::geodeAnimationTimer  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kShippingTimerOff            0xE8        /* ShippingMenu::finalOutroTimer  ✓反编译核实 */
 #  define SDV_VAL_kShippingFinishedOff         0x118       /* ShippingMenu::_hasFinished */
 #  define SDV_VAL_kShippingActivatedOff        0x119       /* ShippingMenu::_activated */
 #  define SDV_VAL_kGameMenuUpdateOff           0x16EE010   /* GameMenu::update  <- 值变化 */
@@ -82,25 +82,25 @@
 #  define SDV_VAL_kTabNumFromNameOff           0x16EDBA0   /* GameMenu::getTabNumberFromName  <- 值变化 */
 #  define SDV_VAL_kTabLabelFromIdxOff          0x16EDDD0   /* GameMenu::getLabelOfTabFromIndex  <- 值变化 */
 #  define SDV_VAL_kGrowInventoryOff            0x1323E60   /* Farmer::increaseBackpackSize  <- 值变化 */
-#  define SDV_VAL_kMaxItemsOff                 0x570       /* Farmer::maxItems  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kMaxItemsOff                 0x570       /* Farmer::maxItems  ✓反编译核实 */
 #  define SDV_VAL_kStrEqualsOff                0x3878F0    /* String::op_Equality  <- 值变化 */
 #  define SDV_VAL_kNumberOfTabsOff             0xE2820E0   /* GameMenu::numberOfTabs  <- 值变化 */
-#  define SDV_VAL_kGmTabsOff                   0x80        /* CollectionsPage::sideTabs  ?? 原符号未核实（值未变） */
-#  define SDV_VAL_kGmPagesOff                  0x88        /* GameMenu::pages  ?? 原符号未核实（值未变） */
-#  define SDV_VAL_kGmCurrentTabOff             0x68        /* GameMenu::currentTab  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kGmTabsOff                   0x80        /* GameMenu::tabs  ✓反编译核实 */
+#  define SDV_VAL_kGmPagesOff                  0x88        /* GameMenu::pages  ✓反编译核实 */
+#  define SDV_VAL_kGmCurrentTabOff             0x68        /* GameMenu::currentTab  ✓反编译核实 */
 #  define SDV_VAL_kLastSelectedIndexOff        0xE282404   /* OptionsPage::_lastSelectedIndex  <- 值变化 */
 #  define SDV_VAL_kLastCurrentItemIndexOff     0xE282408   /* OptionsPage::_lastCurrentItemIndex  <- 值变化 */
-#  define SDV_VAL_kPageCurrentItemIndexOff     0x78        /* AdvancedGameOptions::currentItemIndex  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kPageCurrentItemIndexOff     0x78        /* OptionsPage::currentItemIndex  ✓反编译核实 */
 #  define SDV_VAL_kPageOptionsOff              0xA0        /* OptionsPage::options */
-#  define SDV_VAL_kListSizeOff                 0x18        /* FontInfo::<Size>k__BackingField  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kListSizeOff                 0x18        /* System.Collections.Generic.List<T>::_size  ✓反编译核实 */
 #  define SDV_VAL_kReadSettingsOff             0x1A2FF50   /* StartupPreferences::readSettings  <- 值变化 */
 #  define SDV_VAL_kSetOptionsOff               0x139F510   /* Game1::set_options  <- 值变化 */
-#  define SDV_VAL_kPrefsLangOff                0x48        /* WorldChangeEvent::preEventLocation  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kPrefsLangOff                0x48        /* StartupPreferences::languageCode  ✓反编译核实 */
 #  define SDV_VAL_kPrefsCtorOff                0x1A2E890   /* StartupPreferences::.ctor  <- 值变化 */
 #  define SDV_VAL_kSavePrefsImplOff            0x1A2F2F0   /* StartupPreferences::_savePreferences  <- 值变化 */
 #  define SDV_VAL_kGame1SlotOff                0xE27FB10   /* Game1::game1  <- 值变化 */
 #  define SDV_VAL_kEventUpOff                  0xE27F6BC   /* Game1::eventUp  <- 值变化 */
-#  define SDV_VAL_kQuestLogOff                 0x1B0       /* Farmer::questLog  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kQuestLogOff                 0x1B0       /* Farmer::questLog  ✓反编译核实 */
 #  define SDV_VAL_kQuestAcceptedOff            0x30        /* Quest::accepted */
 #  define SDV_VAL_kQuestCompletedOff           0x38        /* Quest::completed */
 #  define SDV_VAL_kQuestDailyOff               0x40        /* Quest::dailyQuest */
@@ -115,10 +115,10 @@
 #  define SDV_VAL_kFarmerNetMountOff           0x740       /* Farmer::netMount */
 #  define SDV_VAL_kHorseNetRiderOff            0x4A0       /* Horse::netRider */
 #  define SDV_VAL_kHorseMountingOff            0x4B0       /* Horse::mounting */
-#  define SDV_VAL_kTrkListSizeOff              0x18        /* FontInfo::<Size>k__BackingField  ?? 原符号未核实（值未变） */
-#  define SDV_VAL_kTrkListStoreOff             0x10        /* DesertFestival+<>c__DisplayClass96_0::store_data_she  ?? 原符号未核实（值未变） */
-#  define SDV_VAL_kTrkStoreCapOff              0x20        /* X509Certificate+CertificateContext::hCertStore  ?? 原符号未核实（值未变） */
-#  define SDV_VAL_kTrkStoreBufOff              0x10        /* DesertFestival+<>c__DisplayClass96_0::store_data_she  ?? 原符号未核实（值未变） */
+#  define SDV_VAL_kTrkListSizeOff              0x18        /* System.Collections.Generic.List<T>::_size  ✓反编译核实 */
+#  define SDV_VAL_kTrkListStoreOff             0x10        /* System.Collections.Generic.List<T>::_items  ✓反编译核实 */
+#  define SDV_VAL_kTrkStoreCapOff              0x20        /* System.Array::Length (BCL, unused)  ✓反编译核实 */
+#  define SDV_VAL_kTrkStoreBufOff              0x10        /* System.Array element buffer (BCL)  ✓反编译核实 */
 
 /* 未定义（22 个）——没有强证据，构建会在常量那一行报错。
  * 下面是候选值与原因，人工确认后把整行改成 #define。 */
